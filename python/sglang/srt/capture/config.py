@@ -37,12 +37,25 @@ def intervention_control_path() -> Path:
     return Path(os.environ.get(INTERVENTION_CONTROL_ENV) or DEFAULT_INTERVENTION_CONTROL_PATH)
 
 
+# Reserved radix-namespace markers appended by intervention_extra_key (BUG-227).
+INTERVENTION_KEY_MARKERS = (":ipx", ":icv")
+
+
+def extra_key_has_reserved_marker(extra_key: str | None) -> bool:
+    return extra_key is not None and any(m in extra_key for m in INTERVENTION_KEY_MARKERS)
+
+
 def intervention_extra_key(extra_key: str | None, *, profile_idx: int, config_version: str) -> str | None:
     """Radix-cache namespace for a request's intervention state.
 
     Profiles never share prompt KV (``:ipx``), and neither do two versions of the
     control file (``:icv``, BUG-144), since pre-attention interventions change K/V.
+    A caller key containing a reserved marker is refused at the API (TokenizerManager); one
+    that still arrives here is neutralized (":" -> ";") so it can never equal another
+    profile's or config version's namespace (BUG-227).
     """
+    if extra_key_has_reserved_marker(extra_key):
+        extra_key = extra_key.replace(":", ";")
     if profile_idx != 0:
         extra_key = (extra_key or "") + f":ipx{profile_idx}"
     if config_version:

@@ -22,7 +22,13 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from sglang.srt.capture.config import intervention_control_path, infer_enabled, resolve_profiles, resolve_target_layers
+from sglang.srt.capture.config import (
+    CaptureConfigError,
+    infer_enabled,
+    intervention_control_path,
+    resolve_profiles,
+    resolve_target_layers,
+)
 from sglang.srt.capture.intervention import MAX_DIRS
 
 logger = logging.getLogger(__name__)
@@ -167,7 +173,12 @@ def _reload_config(config_path: Path) -> None:
 
         _last_config = new_config
 
-    if changes:
+    refused = [c for c in changes if "REFUSED" in c]
+    if refused:
+        # In-band failure for drivers that confirm reloads from the per-rank watcher line (BUG-169 waits
+        # treat "Failed to parse config" as a failed write); never also log "Reloaded config" here.
+        logger.warning("[intervention] Failed to parse config: %s", "; ".join(refused))
+    elif changes:
         ts = time.strftime("%H:%M:%S")
         logger.info("[intervention] [%s] Reloaded config: %s", ts, "; ".join(changes))
     else:
@@ -585,9 +596,15 @@ def _apply_pre_attn_config(
 
     model_inner = getattr(_model, "model", _model)
     layers = list(model_inner.layers)
+    p = profile_idx
+    if any(hasattr(lyr, "_pre_attn_dirs_p") for lyr in layers):
+        _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, profile_idx=p)
+        return
+    if isinstance(new_pa, dict) and "directions" in new_pa:
+        _refuse_pre_attn(layers, changes, p, "directions needs a server started with max_directions > 1")
+        return
     target_layers = resolve_target_layers(new_cfg, section_key="pre_attn_intervention")
     old_target_layers = resolve_target_layers(old_cfg, section_key="pre_attn_intervention", warn=False)
-    p = profile_idx
 
     removed_layers = old_target_layers - target_layers
     if removed_layers:
@@ -628,39 +645,41 @@ def _apply_pre_attn_config(
     path_changed = just_enabled or new_path != old_path
 
     if path_changed:
-        if new_path and Path(new_path).exists():
-            directions = torch.load(new_path, weights_only=True, map_location="cpu")
-            stacked = None
-            if isinstance(directions, torch.Tensor) and directions.dim() == 2:
-                stacked = directions
-            elif isinstance(directions, dict) and "direction" in directions:
-                v = directions["direction"]
-                if isinstance(v, torch.Tensor) and v.dim() == 2:
-                    stacked = v
-            for i in target_layers:
-                if i >= len(layers):
-                    continue
-                layer = layers[i]
-                if not hasattr(layer, "_pre_attn_direction_p"):
-                    continue
-                d = None
-                if stacked is not None and i < stacked.shape[0]:
-                    d = stacked[i].float()
-                elif isinstance(directions, dict):
-                    key = f"layer_{i}" if f"layer_{i}" in directions else str(i)
-                    if key in directions:
-                        d = directions[key].float()
-                if d is not None:
-                    d = d / (d.norm() + 1e-8)
-                    layer._pre_attn_direction_p[p].copy_(
-                        d.to(layer._pre_attn_direction_p.device)
-                    )
-                    alpha = float(new_pla.get(str(i), new_alpha))
-                    layer._pre_attn_alpha_p[p] = alpha
-            label = "per-layer" if new_pla else f"{new_alpha:.3f}"
-            changes.append(f"pre_attn[{p}]: direction reloaded, alpha={label}")
-        else:
-            changes.append(f"pre_attn[{p}]: enabled but path not found ({new_path})")
+        if not new_path or not Path(new_path).exists():
+            _refuse_pre_attn(layers, changes, p, f"direction_path not found ({new_path})")
+            return
+        directions = torch.load(new_path, weights_only=True, map_location="cpu")
+        stacked = None
+        if isinstance(directions, torch.Tensor) and directions.dim() == 2:
+            stacked = directions
+        elif isinstance(directions, dict) and "direction" in directions:
+            v = directions["direction"]
+            if isinstance(v, torch.Tensor) and v.dim() == 2:
+                stacked = v
+        vecs = {}
+        for i in target_layers:
+            if i >= len(layers) or not hasattr(layers[i], "_pre_attn_direction_p"):
+                continue
+            d = None
+            if stacked is not None and i < stacked.shape[0]:
+                d = stacked[i].float()
+            elif isinstance(directions, dict):
+                key = f"layer_{i}" if f"layer_{i}" in directions else str(i)
+                if key in directions:
+                    d = directions[key].float()
+            vecs[i] = d
+        missing = sorted(i for i, d in vecs.items() if d is None)
+        if missing:
+            # BUG-225: a target layer without a vector would keep its old direction and alpha (stale).
+            _refuse_pre_attn(layers, changes, p, f"{new_path} has no vector for target layers {missing}")
+            return
+        for i, d in vecs.items():
+            layer = layers[i]
+            d = d / (d.norm() + 1e-8)
+            layer._pre_attn_direction_p[p].copy_(d.to(layer._pre_attn_direction_p.device))
+            layer._pre_attn_alpha_p[p] = float(new_pla.get(str(i), new_alpha))
+        label = "per-layer" if new_pla else f"{new_alpha:.3f}"
+        changes.append(f"pre_attn[{p}]: direction reloaded, alpha={label}")
 
     elif new_alpha != old_alpha or new_pla != old_pla:
         for i in target_layers:
@@ -672,6 +691,35 @@ def _apply_pre_attn_config(
                 layer._pre_attn_alpha_p[p] = alpha
         label = "per-layer" if new_pla else f"{new_alpha:.3f}"
         changes.append(f"pre_attn[{p}]: alpha={label}")
+
+
+def _refuse_pre_attn(layers: list, changes: list[str], p: int, why: str) -> None:
+    """Fail closed: this profile's pre_attn alphas go to 0, with a loud, grep-able error line."""
+    for lyr in layers:
+        if hasattr(lyr, "_pre_attn_alphas_p"):
+            lyr._pre_attn_alphas_p[p].zero_()
+        if hasattr(lyr, "_pre_attn_alpha_p"):
+            lyr._pre_attn_alpha_p[p] = 0.0
+    logger.error("[intervention] REFUSED pre_attn config for profile %d (alphas zeroed): %s", p, why)
+    changes.append(f"pre_attn[{p}]: REFUSED ({why}); alphas zeroed")
+
+
+def _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, *, profile_idx: int) -> None:
+    """Rank-k path: every reload re-derives this profile's buffers in place from the full config (target
+    layers can change without the section changing); direction files are cached by path, mtime and size."""
+    from sglang.srt.capture import pre_attn_multi
+
+    if isinstance(new_pa, dict) and "max_directions" in new_pa \
+            and new_pa["max_directions"] != layers[0]._pre_attn_dirs_p.shape[1]:
+        _refuse_pre_attn(layers, changes, profile_idx,
+                         f"max_directions {new_pa['max_directions']} != startup {layers[0]._pre_attn_dirs_p.shape[1]}")
+        return
+    try:
+        n = pre_attn_multi.apply(layers, new_cfg, profile_idx)
+    except CaptureConfigError as e:
+        _refuse_pre_attn(layers, changes, profile_idx, str(e))
+        return
+    changes.append(f"pre_attn[{profile_idx}]: rank-k reloaded on {n} layers")
 
 
 def _apply_post_layer_config(
@@ -843,22 +891,26 @@ def _alphas_changed(new_dirs: list[dict], old_dirs: list[dict]) -> bool:
 
 
 def _zero_all_buffers(changes: list[str]) -> None:
-    """Reset all intervention buffers to no-op values (intervention disabled)."""
+    """Reset all intervention buffers to no-op values (intervention disabled).
+
+    Layer-level alphas (pre_attn, residual, shared expert, post_layer) are reset on EVERY layer; only the
+    router buffers need a MoE gate. Dense layers (e.g. GLM-5.3 layers 0-2) have no gate (BUG-224).
+    """
     model_inner = getattr(_model, "model", _model)
     layers = list(model_inner.layers)
 
     zeroed = 0
+    pre_attn = 0
     for layer in layers:
         gate = getattr(getattr(layer, "mlp", None), "gate", None)
-        if gate is None:
-            continue
-        if hasattr(gate, "_gate_offset_alphas_p"):
-            gate._gate_offset_alphas_p.zero_()
-            zeroed += 1
-        if hasattr(gate, "_gate_offset_composite_p"):
-            gate._gate_offset_composite_p.zero_()
-        if hasattr(gate, "_logit_floor_p"):
-            gate._logit_floor_p.fill_(float("-inf"))
+        if gate is not None:
+            if hasattr(gate, "_gate_offset_alphas_p"):
+                gate._gate_offset_alphas_p.zero_()
+                zeroed += 1
+            if hasattr(gate, "_gate_offset_composite_p"):
+                gate._gate_offset_composite_p.zero_()
+            if hasattr(gate, "_logit_floor_p"):
+                gate._logit_floor_p.fill_(float("-inf"))
         if hasattr(layer, "_residual_alphas_p"):
             layer._residual_alphas_p.zero_()
         moe = getattr(layer, "mlp", None)
@@ -866,8 +918,11 @@ def _zero_all_buffers(changes: list[str]) -> None:
             moe._shared_expert_alpha_p.zero_()
         if hasattr(layer, "_pre_attn_alpha_p"):
             layer._pre_attn_alpha_p.zero_()
+            pre_attn += 1
+        if hasattr(layer, "_pre_attn_alphas_p"):
+            layer._pre_attn_alphas_p.zero_()
         if hasattr(layer, "_post_layer_alphas_p"):
             layer._post_layer_alphas_p.zero_()
 
-    if zeroed > 0:
-        changes.append(f"all buffers zeroed ({zeroed} layers)")
+    if zeroed > 0 or pre_attn > 0:
+        changes.append(f"all buffers zeroed ({zeroed} gate layers, {pre_attn} pre_attn layers)")

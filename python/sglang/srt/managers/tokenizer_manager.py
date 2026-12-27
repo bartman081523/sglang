@@ -244,6 +244,14 @@ def _intervention_config_version() -> str:
     return intervention_config_version()
 
 
+def _validate_intervention_extra_key(extra_key: Optional[str]) -> None:
+    """Refuse a caller extra_key that could alias an intervention radix namespace (BUG-227)."""
+    from sglang.srt.capture.config import INTERVENTION_KEY_MARKERS, extra_key_has_reserved_marker
+
+    if extra_key_has_reserved_marker(extra_key):
+        raise ValueError(f"extra_key must not contain the reserved markers {list(INTERVENTION_KEY_MARKERS)}")
+
+
 def _validate_watermark_request(sampling_params: SamplingParams) -> None:
     watermark = sampling_params.watermark
     features = get_exec().features
@@ -1639,6 +1647,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.vocab_size)
         _validate_watermark_request(sampling_params)
+        _validate_intervention_extra_key(getattr(obj, "extra_key", None))
 
         # Build return object
         if isinstance(obj, GenerateReqInput):

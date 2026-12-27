@@ -868,6 +868,11 @@ def register_intervention_buffers(
 
             pre_attn_count += 1
 
+    pre_attn_rank = _register_pre_attn_multi(
+        layers, cfg=cfg, profiles=profiles, n_profiles=n_profiles,
+        hidden_size=hidden_size, rows=max_tokens_interv, any_pre_attn=any_profile_has_pre_attn,
+    )
+
     # Store profile mapping on model for watcher and Phase 2 dispatch
     model_inner._intervention_profile_map = {
         name: idx for idx, name in enumerate(profile_names)
@@ -891,8 +896,40 @@ def register_intervention_buffers(
         n_profiles,
         profile_names,
     )
+    if pre_attn_rank > 1:
+        logger.info("[intervention] pre_attn max_directions %d (rank-k path on %d/%d layers)",
+                    pre_attn_rank, pre_attn_count, len(layers))
 
     return cfg
+
+
+def _register_pre_attn_multi(layers, *, cfg, profiles, n_profiles, hidden_size, rows, any_pre_attn) -> int:
+    """Rank-k pre_attn buffers when the startup max_directions > 1; returns the rank (1 = legacy path only).
+
+    The rank is a Python int on each layer, fixed here for the server's lifetime: a CUDA graph captured
+    with one path can never be replayed after a reload asks for the other.
+    """
+    if not any(isinstance(c.get("pre_attn_intervention"), dict) and "max_directions" in c["pre_attn_intervention"]
+               for c in [cfg, *profiles.values()]):
+        return 1  # the default, without importing the rank-k module (legacy startups are untouched)
+    from sglang.srt.capture import pre_attn_multi
+
+    k = pre_attn_multi.max_directions_of(cfg, profiles)
+    if k == 1 or not any_pre_attn:
+        return 1
+    for layer in layers:
+        dev = next(layer.parameters()).device
+        layer.register_buffer(
+            "_pre_attn_dirs_p", torch.zeros(n_profiles, k, hidden_size, dtype=torch.float32, device=dev),
+            persistent=False,
+        )
+        layer.register_buffer(
+            "_pre_attn_alphas_p", torch.zeros(n_profiles, k, dtype=torch.float32, device=dev), persistent=False,
+        )
+        layer.register_buffer("_pre_attn_projs", torch.zeros(rows, k, dtype=torch.float32, device=dev),
+                              persistent=False)
+        layer._pre_attn_rank = k
+    return k
 
 
 def _load_intervention_artifacts(
@@ -1095,9 +1132,20 @@ def _load_intervention_artifacts(
                 p, slot_idx, label, path, alpha_desc,
             )
 
-    # intervention_pre_attn: load pre-attention direction
+    # intervention_pre_attn: load pre-attention direction(s)
     pre_attn_cfg = cfg.get("pre_attn_intervention", {})
-    if isinstance(pre_attn_cfg, dict) and pre_attn_cfg.get("enabled", False):
+    if any(hasattr(lyr, "_pre_attn_dirs_p") for lyr in layers):
+        from sglang.srt.capture import pre_attn_multi
+
+        n = pre_attn_multi.apply(layers, cfg, p)  # raises CaptureConfigError on refusal (fatal at startup)
+        if n:
+            logger.info("[intervention] [profile %d] Loaded pre-attn rank-%d directions on %d layers",
+                        p, layers[0]._pre_attn_dirs_p.shape[1], n)
+    elif isinstance(pre_attn_cfg, dict) and "directions" in pre_attn_cfg:
+        raise CaptureConfigError(
+            "pre_attn_intervention.directions needs a server started with "
+            "pre_attn_intervention.max_directions > 1 (the rank-1 path reads direction_path only)")
+    elif isinstance(pre_attn_cfg, dict) and pre_attn_cfg.get("enabled", False):
         target_layers = resolve_target_layers(cfg, section_key="pre_attn_intervention", warn=True)
         pa_path = pre_attn_cfg.get("direction_path", "")
         pa_alpha_raw = pre_attn_cfg.get("alpha", 0.0)

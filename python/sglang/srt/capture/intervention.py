@@ -163,6 +163,8 @@ def apply_pre_attn_direction(
         return hidden_states
     if layer._residual_hs_f32 is None:
         return hidden_states
+    if getattr(layer, "_pre_attn_rank", 1) > 1:
+        return _apply_pre_attn_multi(layer, hidden_states, forward_batch)
 
     bs = hidden_states.shape[0]
     scratch = _use_scratch("apply_pre_attn_direction", bs, layer._residual_hs_f32.shape[0])
@@ -178,6 +180,28 @@ def apply_pre_attn_direction(
 
     torch.addr(hs_f32, proj, direction, beta=1, alpha=-1, out=hs_f32)
 
+    hidden_states.copy_(hs_f32)
+    return hidden_states
+
+
+def _apply_pre_attn_multi(layer: torch.nn.Module, hidden_states: torch.Tensor, forward_batch=None) -> torch.Tensor:
+    """Rank-k pre-attention projection removal (in-place, CUDA-graph-safe).
+
+    h -= sum_j alpha_j (h . d_j) d_j  with D = _pre_attn_dirs_p[profile] [K, H] (orthonormal rows, checked at
+    load) and _pre_attn_alphas_p[profile] [K]; unused slots have alpha 0 and are exact no-ops. Selected only
+    when the layer was registered with max_directions > 1 (a Python int fixed at startup, never per forward).
+    """
+    bs = hidden_states.shape[0]
+    scratch = _use_scratch("apply_pre_attn_direction", bs, layer._residual_hs_f32.shape[0])
+    profile_idx = forward_batch.intervention_profile_idx if forward_batch is not None else 0
+    dirs = layer._pre_attn_dirs_p[profile_idx]
+    alphas = layer._pre_attn_alphas_p[profile_idx]
+    hs_f32 = _rows(layer._residual_hs_f32, bs, scratch)
+    hs_f32.copy_(hidden_states)
+    projs = _rows(layer._pre_attn_projs, bs, scratch)
+    torch.mm(hs_f32, dirs.T, out=projs)
+    projs.mul_(alphas.unsqueeze(0))
+    hs_f32.addmm_(projs, dirs, alpha=-1)
     hidden_states.copy_(hs_f32)
     return hidden_states
 
