@@ -1,3 +1,36 @@
+## About this fork
+
+This fork of SGLang adds pre-attention direction steering for Mixture-of-Experts models: a direction is added to
+the attention input of selected layers with a per-layer strength α, and the α vector is tuned with CMA-ES. It also
+adds per-request activation capture (MoE routing and activation statistics).
+
+| Branch | Model line |
+|---|---|
+| [`release/v41`](https://github.com/ela2342/sglang/tree/release/v41) | DeepSeek-V4.1-Flash |
+| [`release/glm53`](https://github.com/ela2342/sglang/tree/release/glm53) | GLM-5.3 (FP8 and BF16) |
+
+This is `release/glm53`. The two lines are separate branches and are not merged.
+
+**Start here: [`repro/README.md`](repro/README.md)**
+
+- `repro/cmaes/`: the CMA-ES driver for the per-layer α, and the scorer interface stub
+- `repro/bake/`: baking the steering into FP8 weights (GLM-5.3)
+- `repro/pins/`: pinned package lists
+- `repro/docs/`: build, launch, control file, directions and α, CMA-ES, bake
+
+Code entry points:
+
+- `python/sglang/srt/capture/`: the capture and intervention package (config, buffer registry, CUDA-graph capture,
+  control-file watcher)
+- `python/sglang/srt/capture/intervention.py`: the steering interventions
+- `docs/capture-and-intervention.md`: the framework reference
+
+CPU tests (torch on CPU, no GPU): `PYTHONPATH=python python -m pytest -q tests/capture`
+
+Licence: Apache-2.0, as upstream (see [`LICENSE`](LICENSE)). Upstream's README follows unchanged.
+
+---
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">
