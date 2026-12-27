@@ -12,6 +12,7 @@ Thread-safe: all buffer updates are serialized through a lock.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -42,17 +43,22 @@ _model: nn.Module | None = None
 _last_mtime: float = 0.0
 _last_config: dict[str, Any] = {}
 _shutdown_event = threading.Event()
+# Rank-k builds: no per-rank thread; intervention_sync applies one agreed snapshot on every TP rank (BUG-269).
+_agreed_mode = False
+_config_path: Path | None = None
 
 
 def start_watcher(
     model: nn.Module,
     config_path: Path | None = None,
 ) -> None:
-    """Start the config watcher daemon thread."""
-    global _watcher_thread, _model, _last_mtime, _last_config
+    """Start the config watcher daemon thread, or, with rank-k pre_attn buffers registered, enter agreed mode
+    (the scheduler's intervention_sync is then the only reader and applier)."""
+    global _watcher_thread, _model, _last_mtime, _last_config, _agreed_mode, _config_path
 
     if config_path is None:
         config_path = intervention_control_path()
+    _config_path = config_path
 
     _model = model
     _shutdown_event.clear()
@@ -64,6 +70,13 @@ def start_watcher(
         except (json.JSONDecodeError, OSError):
             _last_config = {}
 
+    model_inner = getattr(model, "model", model)
+    if any(hasattr(lyr, "_pre_attn_dirs_p") for lyr in model_inner.layers):
+        _agreed_mode = True
+        logger.info("[intervention] Rank-k buffers registered: agreed mode, no per-rank watcher thread "
+                    "(TP rank 0 reads %s; every rank applies one agreed snapshot)", config_path)
+        return
+
     _watcher_thread = threading.Thread(
         target=_poll_loop,
         args=(config_path,),
@@ -72,6 +85,15 @@ def start_watcher(
     )
     _watcher_thread.start()
     logger.info("[intervention] Config watcher started (polling %s every %.0fs)", config_path, _POLL_INTERVAL)
+
+
+def agreed_mode() -> bool:
+    return _agreed_mode
+
+
+def control_path() -> Path:
+    assert _config_path is not None, "start_watcher has not run"
+    return _config_path
 
 
 def stop_watcher() -> None:
@@ -130,59 +152,170 @@ def _reload_config(config_path: Path) -> None:
     changes: list[str] = []
 
     with _lock:
-        old_enabled = infer_enabled(_last_config)
-        new_enabled = infer_enabled(new_config)
-
-        if old_enabled != new_enabled:
-            changes.append(f"enabled: {old_enabled} -> {new_enabled}")
-
-        if new_enabled:
-            model_inner = getattr(_model, "model", _model)
-            profile_map = getattr(model_inner, "_intervention_profile_map", None)
-
-            if profile_map is not None:
-                new_profiles = resolve_profiles(new_config)
-                old_profiles = resolve_profiles(_last_config)
-
-                unregistered = set(new_profiles.keys()) - set(profile_map.keys())
-                if unregistered:
-                    logger.warning(
-                        "[intervention] New profile(s) %s in config but not registered "
-                        "at startup — ignored until server restart",
-                        sorted(unregistered),
-                    )
-
-                for profile_name, profile_idx in profile_map.items():
-                    new_pcfg = new_profiles.get(profile_name, {})
-                    old_pcfg = old_profiles.get(profile_name, {})
-                    _apply_gate_offset_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-                    _apply_logit_floor_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-                    _apply_residual_direction_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-                    _apply_shared_expert_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-                    _apply_pre_attn_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-                    _apply_post_layer_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
-            else:
-                _apply_gate_offset_config(new_config, _last_config, changes)
-                _apply_logit_floor_config(new_config, _last_config, changes)
-                _apply_residual_direction_config(new_config, _last_config, changes)
-                _apply_shared_expert_config(new_config, _last_config, changes)
-                _apply_pre_attn_config(new_config, _last_config, changes)
-                _apply_post_layer_config(new_config, _last_config, changes)
-        else:
-            _zero_all_buffers(changes)
-
+        _apply_config_locked(new_config, changes)
         _last_config = new_config
 
+    log_changes(changes)
+
+
+def _apply_config_locked(
+    new_config: dict[str, Any],
+    changes: list[str],
+    agreed_pre_attn: dict[int, tuple[bool, Any]] | None = None,
+) -> None:
+    """Apply ``new_config`` against ``_last_config``; caller holds ``_lock`` and advances ``_last_config``.
+    ``agreed_pre_attn`` {profile: (ok, vals | reason)} replaces the rank-local rank-k verdict (agreed mode)."""
+    old_enabled = infer_enabled(_last_config)
+    new_enabled = infer_enabled(new_config)
+
+    if old_enabled != new_enabled:
+        changes.append(f"enabled: {old_enabled} -> {new_enabled}")
+
+    if new_enabled:
+        model_inner = getattr(_model, "model", _model)
+        profile_map = getattr(model_inner, "_intervention_profile_map", None)
+
+        if profile_map is not None:
+            new_profiles = resolve_profiles(new_config)
+            old_profiles = resolve_profiles(_last_config)
+
+            unregistered = set(new_profiles.keys()) - set(profile_map.keys())
+            if unregistered:
+                logger.warning(
+                    "[intervention] New profile(s) %s in config but not registered "
+                    "at startup — ignored until server restart",
+                    sorted(unregistered),
+                )
+
+            for profile_name, profile_idx in profile_map.items():
+                new_pcfg = new_profiles.get(profile_name, {})
+                old_pcfg = old_profiles.get(profile_name, {})
+                _apply_gate_offset_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
+                _apply_logit_floor_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
+                _apply_residual_direction_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
+                _apply_shared_expert_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
+                _apply_pre_attn_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx,
+                                       agreed=_agreed_for(agreed_pre_attn, profile_idx))
+                _apply_post_layer_config(new_pcfg, old_pcfg, changes, profile_idx=profile_idx)
+        else:
+            _apply_gate_offset_config(new_config, _last_config, changes)
+            _apply_logit_floor_config(new_config, _last_config, changes)
+            _apply_residual_direction_config(new_config, _last_config, changes)
+            _apply_shared_expert_config(new_config, _last_config, changes)
+            _apply_pre_attn_config(new_config, _last_config, changes,
+                                   agreed=_agreed_for(agreed_pre_attn, 0))
+            _apply_post_layer_config(new_config, _last_config, changes)
+    else:
+        _zero_all_buffers(changes)
+
+
+def _agreed_for(agreed_pre_attn: dict[int, tuple[bool, Any]] | None, p: int) -> tuple[bool, Any] | None:
+    if agreed_pre_attn is None:
+        return None
+    # Agreed mode must have validated every profile it applies; a missing entry is a refusal, never a local apply.
+    return agreed_pre_attn.get(p, (False, f"profile {p} was not in the agreed verdict set"))
+
+
+def log_changes(changes: list[str], suffix: str = "") -> None:
     refused = [c for c in changes if "REFUSED" in c]
     if refused:
         # In-band failure for drivers that confirm reloads from the per-rank watcher line (BUG-169 waits
         # treat "Failed to parse config" as a failed write); never also log "Reloaded config" here.
-        logger.warning("[intervention] Failed to parse config: %s", "; ".join(refused))
+        logger.warning("[intervention] Failed to parse config: %s%s", "; ".join(refused), suffix)
     elif changes:
         ts = time.strftime("%H:%M:%S")
-        logger.info("[intervention] [%s] Reloaded config: %s", ts, "; ".join(changes))
+        logger.info("[intervention] [%s] Reloaded config: %s%s", ts, "; ".join(changes), suffix)
     else:
-        logger.info("[intervention] Config file touched but no effective changes")
+        logger.info("[intervention] Config file touched but no effective changes%s", suffix)
+
+
+def _per_profile_configs(new_config: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """{profile: the config ``_apply_config_locked`` applies to it}; {} when nothing is applied per profile."""
+    if _model is None or not infer_enabled(new_config):
+        return {}
+    model_inner = getattr(_model, "model", _model)
+    profile_map = getattr(model_inner, "_intervention_profile_map", None)
+    if profile_map is None:
+        return {0: new_config}
+    profiles = resolve_profiles(new_config)
+    return {idx: profiles.get(name, {}) for name, idx in profile_map.items()}
+
+
+_FILE_SECTIONS = ("gate_offset", "residual_direction", "post_layer_intervention")
+
+
+def section_file_shas(new_config: dict[str, Any]) -> dict[int, list[str]]:
+    """{profile: ["<section>:<path>:<sha256|missing>", ...]} for every file an enabled non-pre_attn section names.
+    These sections load their files by path during the apply, so agreed mode hashes them before and after it."""
+    out: dict[int, list[str]] = {}
+    for p, cfg in _per_profile_configs(new_config).items():
+        refs: list[tuple[str, str]] = []
+        for sec in _FILE_SECTIONS:
+            s = cfg.get(sec, {})
+            default_on = sec == "gate_offset"  # gate_offset defaults to enabled, the others to disabled
+            if isinstance(s, dict) and s.get("enabled", default_on):
+                refs += [(sec, e.get("path", "")) for e in _normalize_directions_config(s)]
+        lf = cfg.get("logit_floor", {})
+        if isinstance(lf, dict) and lf.get("enabled", False):
+            refs.append(("logit_floor", lf.get("floor_values_path", "")))
+        se = cfg.get("shared_expert_intervention", {})
+        if isinstance(se, dict) and se.get("enabled", False):
+            refs.append(("shared_expert_intervention", se.get("direction_path", "")))
+        out[p] = [f"{sec}:{path}:{_file_sha(path)}" for sec, path in refs]
+    return out
+
+
+def _file_sha(path: str) -> str:
+    if not path:
+        return "missing"
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def validate_pre_attn(new_config: dict[str, Any]) -> dict[int, tuple[bool, str, Any, list[str]]]:
+    """Rank-local rank-k verdict per profile, no state change: {profile: (ok, reason, vals, direction shas)}.
+    Mirrors which config each profile's pre_attn apply would see in ``_apply_config_locked``."""
+    from sglang.srt.capture import pre_attn_multi
+
+    per_profile = _per_profile_configs(new_config)
+    if not per_profile:
+        return {}
+    layers = list(getattr(_model, "model", _model).layers)
+    n_slots = pre_attn_multi.n_slots_of(layers)
+    out: dict[int, tuple[bool, str, Any, list[str]]] = {}
+    for p, cfg in per_profile.items():
+        pa = cfg.get("pre_attn_intervention", {})
+        if isinstance(pa, dict) and "max_directions" in pa and pa["max_directions"] != n_slots:
+            out[p] = (False, f"max_directions {pa['max_directions']} != startup {n_slots}", None, [])
+            continue
+        try:
+            vals, shas = pre_attn_multi.compute_with_shas(layers, cfg, n_slots)
+        except CaptureConfigError as e:
+            out[p] = (False, str(e), None, [])
+            continue
+        out[p] = (True, "", vals, shas)
+    return out
+
+
+def apply_agreed(new_config: dict[str, Any], agreed_pre_attn: dict[int, tuple[bool, Any]]) -> list[str]:
+    """Agreed mode, all-or-none per snapshot: if any profile is refused, only the refused profiles' pre_attn
+    alphas are zeroed and nothing else is applied, so ``_last_config`` stays the last applied config (D5)."""
+    global _last_config
+    changes: list[str] = []
+    with _lock:
+        refused = {p: why for p, (ok, why) in agreed_pre_attn.items() if not ok}
+        if refused:
+            model_inner = getattr(_model, "model", _model)
+            layers = list(model_inner.layers)
+            for p in sorted(refused):
+                _refuse_pre_attn(layers, changes, p, refused[p])
+        else:
+            _apply_config_locked(new_config, changes, agreed_pre_attn)
+            _last_config = new_config
+    return changes
 
 
 def _apply_gate_offset_config(
@@ -589,6 +722,7 @@ def _apply_pre_attn_config(
     changes: list[str],
     *,
     profile_idx: int = 0,
+    agreed: tuple[bool, Any] | None = None,
 ) -> None:
     """Update pre-attention intervention buffers from config."""
     new_pa = new_cfg.get("pre_attn_intervention", {})
@@ -598,7 +732,7 @@ def _apply_pre_attn_config(
     layers = list(model_inner.layers)
     p = profile_idx
     if any(hasattr(lyr, "_pre_attn_dirs_p") for lyr in layers):
-        _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, profile_idx=p)
+        _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, profile_idx=p, agreed=agreed)
         return
     if isinstance(new_pa, dict) and "directions" in new_pa:
         _refuse_pre_attn(layers, changes, p, "directions needs a server started with max_directions > 1")
@@ -704,10 +838,20 @@ def _refuse_pre_attn(layers: list, changes: list[str], p: int, why: str) -> None
     changes.append(f"pre_attn[{p}]: REFUSED ({why}); alphas zeroed")
 
 
-def _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, *, profile_idx: int) -> None:
+def _apply_pre_attn_multi_config(layers, new_pa, old_pa, new_cfg, changes, *, profile_idx: int,
+                                 agreed: tuple[bool, Any] | None = None) -> None:
     """Rank-k path: every reload re-derives this profile's buffers in place from the full config (target
     layers can change without the section changing); direction files are cached by path, mtime and size."""
     from sglang.srt.capture import pre_attn_multi
+
+    if agreed is not None:
+        ok, payload = agreed
+        if not ok:
+            _refuse_pre_attn(layers, changes, profile_idx, payload)
+            return
+        n = pre_attn_multi.write(layers, payload, profile_idx)
+        changes.append(f"pre_attn[{profile_idx}]: rank-k reloaded on {n} layers")
+        return
 
     if isinstance(new_pa, dict) and "max_directions" in new_pa \
             and new_pa["max_directions"] != layers[0]._pre_attn_dirs_p.shape[1]:

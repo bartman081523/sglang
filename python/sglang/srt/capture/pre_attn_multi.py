@@ -21,7 +21,10 @@ The legacy single ``direction_path`` form is accepted in rank-k mode as slot 0.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -69,12 +72,19 @@ def entries_of(section: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _load(path: str):
-    st = Path(path).stat()
-    key = (path, st.st_mtime_ns, st.st_size)
-    if key not in _cache:
-        _cache.clear()  # keep one generation only
-        _cache[key] = torch.load(path, weights_only=True, map_location="cpu")
+def _load(path: str) -> tuple[Any, str]:
+    """(object, sha256 of the bytes it was deserialised from); fstat on the open fd keys the cache, so the
+    key, the hash and the tensors all describe the same file version even under an atomic replace."""
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        key = (path, st.st_mtime_ns, st.st_size)
+        if key not in _cache:
+            data = f.read()
+            _cache.clear()  # keep one generation only
+            _cache[key] = (
+                torch.load(io.BytesIO(data), weights_only=True, map_location="cpu"),
+                hashlib.sha256(data).hexdigest(),
+            )
     return _cache[key]
 
 
@@ -102,20 +112,30 @@ def _alpha(entry: dict[str, Any], i: int) -> float:
 
 def compute(layers: list, cfg: dict[str, Any], n_slots: int) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
     """{layer: (dirs [n_slots, H], alphas [n_slots])} for every target layer; raises on any refusal."""
+    return compute_with_shas(layers, cfg, n_slots)[0]
+
+
+def compute_with_shas(
+    layers: list, cfg: dict[str, Any], n_slots: int
+) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], list[str]]:
+    """``compute`` plus the sha256 of every direction file it loaded, in entry order."""
     section = cfg.get("pre_attn_intervention", {})
     if not isinstance(section, dict) or not section.get("enabled", False):
-        return {}
+        return {}, []
     entries = entries_of(section)
     if len(entries) > n_slots:
         raise CaptureConfigError(
             f"pre_attn_intervention has {len(entries)} directions but the server was started with "
             f"max_directions={n_slots} (restart needed to change it)")
     loaded = []
+    shas = []
     for j, e in enumerate(entries):
         path = e.get("path", "")
         if not path or not Path(path).exists():
             raise CaptureConfigError(f"pre_attn_intervention.directions[{j}].path does not exist: {path}")
-        loaded.append(_load(path))
+        obj, sha = _load(path)
+        loaded.append(obj)
+        shas.append(sha)
     out = {}
     for i in sorted(resolve_target_layers(cfg, section_key="pre_attn_intervention", warn=False)):
         if i >= len(layers) or not hasattr(layers[i], "_pre_attn_dirs_p"):
@@ -145,7 +165,7 @@ def compute(layers: list, cfg: dict[str, Any], n_slots: int) -> dict[int, tuple[
                     f"pre_attn_intervention directions at layer {i} are not orthonormal "
                     f"(max |D D^T - I| = {off:.2e} > {ORTHO_TOL})")
         out[i] = (dirs, alphas)
-    return out
+    return out, shas
 
 
 def apply(layers: list, cfg: dict[str, Any], profile_idx: int) -> int:
@@ -154,7 +174,18 @@ def apply(layers: list, cfg: dict[str, Any], profile_idx: int) -> int:
     regs = [lyr for lyr in layers if hasattr(lyr, "_pre_attn_dirs_p")]
     if not regs:
         return 0
-    vals = compute(layers, cfg, regs[0]._pre_attn_dirs_p.shape[1])
+    return write(layers, compute(layers, cfg, regs[0]._pre_attn_dirs_p.shape[1]), profile_idx)
+
+
+def n_slots_of(layers: list) -> int:
+    """Registered rank-k slot count (0 if this model has no rank-k buffers)."""
+    regs = [lyr for lyr in layers if hasattr(lyr, "_pre_attn_dirs_p")]
+    return regs[0]._pre_attn_dirs_p.shape[1] if regs else 0
+
+
+def write(layers: list, vals: dict[int, tuple[torch.Tensor, torch.Tensor]], profile_idx: int) -> int:
+    """Zero this profile's rank-k buffers on every registered layer, then copy ``vals`` (from ``compute``)."""
+    regs = [lyr for lyr in layers if hasattr(lyr, "_pre_attn_dirs_p")]
     for lyr in regs:
         lyr._pre_attn_dirs_p[profile_idx].zero_()
         lyr._pre_attn_alphas_p[profile_idx].zero_()

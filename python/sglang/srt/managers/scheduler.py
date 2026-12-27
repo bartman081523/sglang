@@ -419,6 +419,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.capture.control_snapshot import InterventionControlSnapshot
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -767,6 +768,7 @@ class Scheduler(
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
+        self.maybe_init_intervention_sync()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1926,6 +1928,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (InterventionControlSnapshot, self.handle_intervention_snapshot),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
@@ -2294,6 +2297,9 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+            if self.intervention_sync is not None:
+                # Only TP rank 0 offers snapshots; they ride the request broadcast to every TP rank.
+                local_reqs = [*local_reqs, *self.intervention_sync.poll()]
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -2473,6 +2479,33 @@ class Scheduler(
         self.profiler_manager = SchedulerProfilerManager(
             get_forward_ct=lambda: self.forward_ct,
         )
+
+    def maybe_init_intervention_sync(self) -> None:
+        """Agree on one intervention control snapshot across TP ranks (rank-k pre_attn builds only)."""
+        from sglang.srt.capture import intervention_sync
+
+        self.intervention_sync = intervention_sync.maybe_create(
+            tp_rank=get_parallel().tp_rank,
+            tp_size=get_parallel().tp_size,
+            tp_cpu_group=self.tp_cpu_group,
+            tp_src_rank=self.tp_group.ranks[0],
+            forward_stream_ctx=lambda: self.forward_stream_ctx,
+            # Non-overlap forwards do not run on forward_stream: wait for the writes on the host.
+            forward_stream_sync=lambda: self.forward_stream.synchronize(),
+            forward_ct=lambda: self.forward_ct,
+            attn_dp_enabled=get_parallel().attn_dp_enabled,
+            local_control_broadcast=(
+                get_parallel().enable_dp_attention_local_control_broadcast
+                or get_exec().moe.is_ep_scale_joiner
+            ),
+            pp_size=get_parallel().pp_size,
+        )
+        if self.intervention_sync is not None:
+            self.intervention_sync.startup_sync()
+
+    def handle_intervention_snapshot(self, snap) -> None:
+        """Validate, agree on and apply one intervention control snapshot on this rank."""
+        self.intervention_sync.handle(snap)
 
     def init_weight_updater(self) -> None:
         self.weight_updater = SchedulerWeightUpdaterManager(
