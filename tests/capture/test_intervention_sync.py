@@ -37,6 +37,8 @@ def _real_capture_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp_attn)
     ctx = MagicMock()
     ctx.get_parallel = MagicMock(return_value=types.SimpleNamespace(attn_tp_size=1, attn_dp_size=1))
+    # No prefill or tail graphs: the shared scratch is sized from decode rows only (GCI merge).
+    ctx.get_exec = MagicMock(return_value=types.SimpleNamespace(graph=types.SimpleNamespace(cuda_graph_config=None)))
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", ctx)
     if "sglang.srt.layers" not in sys.modules:
         pkg = types.ModuleType("sglang.srt.layers")
