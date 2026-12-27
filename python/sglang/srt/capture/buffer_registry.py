@@ -693,7 +693,7 @@ def _log_capture_buffer_addresses(model_inner: nn.Module, layers: list) -> None:
 
 def decoder_replay_tail_active(model: nn.Module) -> bool:
     """True when the model built a DeepSeek-V4 DecoderReplayTail (row-bucket graphs of its late layers)."""
-    # Only DeepseekV4Model has the attribute; other architectures never build a tail.
+    # Only DeepseekV4Model defines decoder_replay_tail (class default None); other architectures lack it.
     return getattr(getattr(model, "model", model), "decoder_replay_tail", None) is not None
 
 

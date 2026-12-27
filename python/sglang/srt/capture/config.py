@@ -631,6 +631,7 @@ def validate_capture_runtime(
     input_scattered: bool,
     disable_radix_cache: bool | None,
     max_running_requests: int | None,
+    decoder_tail_graph_active: bool = False,
 ) -> list[str]:
     """Check server settings that capture depends on. Raises CaptureConfigError, returns warnings.
 
@@ -650,6 +651,13 @@ def validate_capture_runtime(
         errors.append(
             f"prefill CUDA graph backend is '{prefill_graph_backend}'; capture requires eager prefill. "
             "Launch with --cuda-graph-backend-prefill disabled (decode graphs stay on)."
+        )
+    # DeepSeek-V4 replay-tail graphs capture the late layers mid-serving, where capture hooks skip (BUG-185).
+    if decoder_tail_graph_active:
+        errors.append(
+            "DeepSeek-V4 decoder replay-tail CUDA graphs are active (SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS > 0); "
+            "late-layer capture would be empty after the first long prefill. "
+            "Launch with SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS=0."
         )
     if attn_dp_size > 1:
         errors.append(f"attn_dp_size={attn_dp_size}: capture supports attention TP only (no DP attention).")

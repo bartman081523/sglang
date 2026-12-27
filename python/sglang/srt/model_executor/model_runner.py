@@ -1073,7 +1073,10 @@ class ModelRunner:
         # Runs after alloc_memory_pool (self.max_running_requests available)
         # and before init_cuda_graphs (buffers must exist for graph capture).
         try:
-            from sglang.srt.capture.buffer_registry import register_capture_buffers
+            from sglang.srt.capture.buffer_registry import (
+                decoder_replay_tail_active,
+                register_capture_buffers,
+            )
             from sglang.srt.capture.capture_manager import init_flush_system
 
             _capture_cfg = register_capture_buffers(
@@ -1094,6 +1097,7 @@ class ModelRunner:
                     input_scattered=bool(get_parallel().enable_attn_tp_input_scattered),
                     disable_radix_cache=self.server_args.disable_radix_cache,
                     max_running_requests=self.server_args.max_running_requests,
+                    decoder_tail_graph_active=decoder_replay_tail_active(self.model),
                 ):
                     logger.warning(_w)
                 init_flush_system(self.model, _capture_cfg)
