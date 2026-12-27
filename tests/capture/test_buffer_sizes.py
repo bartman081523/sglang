@@ -1,4 +1,4 @@
-"""L1.2: Buffer size computation and guard conditions.
+"""Buffer size computation and guard conditions.
 
 Tests that register_capture_buffers() and register_intervention_buffers()
 compute correct tensor shapes and respect guard conditions (MLA, shared experts).
@@ -21,9 +21,15 @@ def _ensure_deps_loaded():
     """Load config and intervention modules first (buffer_registry depends on them)."""
     _load_capture_module("config.py")
     _load_capture_module("intervention.py")
-    # Stub the lazy import target (attention-TP size comes from the runtime parallel context).
+    # Stub the lazy import target
+    dp_attn = MagicMock()
+    dp_attn.get_attention_tp_size = MagicMock(return_value=1)
+    sys.modules.setdefault("sglang.srt.layers.dp_attention", dp_attn)
+    # Intervention scratch sizing reads the runtime parallel context.
     runtime_ctx = MagicMock()
     runtime_ctx.get_parallel = MagicMock(return_value=SimpleNamespace(attn_tp_size=1, attn_dp_size=1))
+    # No prefill or tail graphs: the shared scratch is sized from decode rows only.
+    runtime_ctx.get_exec = MagicMock(return_value=SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=None)))
     sys.modules.setdefault("sglang.srt.runtime_context", runtime_ctx)
     # Stub sglang.srt.layers parent package
     import types

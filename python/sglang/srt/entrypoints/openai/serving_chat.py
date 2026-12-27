@@ -1422,6 +1422,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Resolve LoRA adapter from model parameter or explicit lora_path
         lora_path = self._resolve_lora_path(request.model, request.lora_path)
+        intervention_profile_idx = self._resolve_intervention_profile(request.model)
         img_max_dynamic_patch, vid_max_dynamic_patch = _extract_max_dynamic_patch(
             request
         )
@@ -1446,6 +1447,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ),
             modalities=processed_messages.modalities,
             lora_path=lora_path,
+            intervention_profile_idx=intervention_profile_idx,
             bootstrap_host=request.bootstrap_host,
             bootstrap_port=request.bootstrap_port,
             bootstrap_room=request.bootstrap_room,

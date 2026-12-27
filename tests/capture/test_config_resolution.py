@@ -1,4 +1,4 @@
-"""L1.1: Config resolution for all 4 architectures.
+"""Config resolution for all 4 architectures.
 
 Tests the getattr chains in buffer_registry.py:55-62 and :487 against
 mock config objects simulating each model architecture.

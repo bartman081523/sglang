@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -226,21 +227,26 @@ class InterventionRuntimeError(CaptureConfigError):
     """Server settings under which interventions would not apply to every forward; fatal at startup."""
 
 
-def validate_intervention_runtime(
-    *, prefill_graph_backend: str | None, decoder_tail_graph_active: bool = False
-) -> None:
-    """Interventions require eager prefill.
+_GCI_ENV = "SGLANG_ENABLE_INTERVENTION_GRAPHS"
 
-    Prefill CUDA graphs are captured once per token bucket with profile 0 baked in (the prefill
-    runner has no intervention-profile key), and a captured shape larger than the intervention
-    scratch cannot take the allocating fallback, so prefill would not be intervened as configured.
+
+def validate_intervention_runtime(
+    *,
+    prefill_graph_backend: str | None,
+    decoder_tail_graph_active: bool = False,
+    graph_mode: bool = False,
+    speculative_algorithm: Any = None,
+    attn_dp_size: int = 1,
+    disaggregation_mode: Any = "null",
+    two_batch_overlap: bool = False,
+) -> None:
+    """Refuse server settings under which interventions would not apply to every forward.
+
+    Without graph mode, interventions require eager prefill: the hooks would select the
+    profile with a host int that a captured graph bakes in. Graph mode allows prefill graphs,
+    but not settings the shared scratch and device-side profile do not cover. The DeepSeek-V4
+    replay tail is refused in every mode (graph mode is not validated inside it).
     """
-    if prefill_graph_backend not in (None, "disabled"):
-        raise InterventionRuntimeError(
-            f"[intervention] prefill CUDA graph backend is '{prefill_graph_backend}'; interventions "
-            "require eager prefill. Launch with --cuda-graph-backend-prefill disabled "
-            "(decode graphs stay on)."
-        )
     # DeepSeek-V4 replay-tail graphs capture the late layers mid-serving, outside the prefill backend (BUG-182).
     if decoder_tail_graph_active:
         raise InterventionRuntimeError(
@@ -248,6 +254,49 @@ def validate_intervention_runtime(
             "(SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS > 0); interventions cannot run inside them. "
             "Launch with SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS=0."
         )
+    if not graph_mode:
+        _refuse_prefill_graphs_without_graph_mode(prefill_graph_backend=prefill_graph_backend)
+        return
+    errors = _graph_mode_conflicts(
+        speculative_algorithm=speculative_algorithm,
+        attn_dp_size=attn_dp_size,
+        disaggregation_mode=disaggregation_mode,
+        two_batch_overlap=two_batch_overlap,
+    )
+    if errors:
+        raise InterventionRuntimeError(
+            f"[intervention] graph mode ({_GCI_ENV}=1) is incompatible with: " + " | ".join(errors)
+        )
+
+
+def _refuse_prefill_graphs_without_graph_mode(*, prefill_graph_backend: str | None) -> None:
+    if prefill_graph_backend not in (None, "disabled"):
+        raise InterventionRuntimeError(
+            f"[intervention] prefill CUDA graph backend is '{prefill_graph_backend}'; interventions "
+            "require eager prefill. Launch with --cuda-graph-backend-prefill disabled "
+            f"(decode graphs stay on), or enable graph-compatible interventions with {_GCI_ENV}=1."
+        )
+
+
+def _graph_mode_conflicts(
+    *, speculative_algorithm: Any, attn_dp_size: int, disaggregation_mode: Any, two_batch_overlap: bool
+) -> list[str]:
+    errors: list[str] = []
+    # Draft and verify forwards run their own graphs and call the model outside _forward_raw.
+    spec = speculative_algorithm.name if isinstance(speculative_algorithm, Enum) else speculative_algorithm
+    # Upstream spells "off" as None or "NONE".
+    if spec is not None and str(spec).upper() != "NONE":
+        errors.append(f"speculative decoding ({spec})")
+    # Ranks would replay buckets sized by other ranks' rows; the scratch is sized per rank.
+    if attn_dp_size > 1:
+        errors.append(f"DP attention (attn_dp_size={attn_dp_size})")
+    mode = disaggregation_mode.value if isinstance(disaggregation_mode, Enum) else disaggregation_mode
+    if mode not in (None, "null"):
+        errors.append(f"PD disaggregation (mode={mode})")
+    # Two interleaved micro-batches would share one scratch set.
+    if two_batch_overlap:
+        errors.append("two-batch overlap")
+    return errors
 
 
 class InterventionInitError(CaptureConfigError):

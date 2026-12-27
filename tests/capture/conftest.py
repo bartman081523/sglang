@@ -17,11 +17,15 @@ def _ensure_parent_packages():
     """Register stub parent packages so submodule imports resolve."""
     import types
     for name in ("sglang", "sglang.srt", "sglang.srt.capture"):
+        path = [str(_SGLANG_ROOT / name.replace(".", "/"))]
         if name not in sys.modules:
             pkg = types.ModuleType(name)
-            pkg.__path__ = [str(_SGLANG_ROOT / name.replace(".", "/"))]
+            pkg.__path__ = path
             pkg.__package__ = name
             sys.modules[name] = pkg
+        elif not hasattr(sys.modules[name], "__path__"):
+            # A collection-time stub without __path__ would block every submodule import.
+            sys.modules[name].__path__ = path
 
 
 def _load_capture_module(filename: str):
@@ -29,12 +33,19 @@ def _load_capture_module(filename: str):
     _ensure_parent_packages()
     filepath = _CAPTURE_PKG / filename
     mod_name = f"sglang.srt.capture.{filepath.stem}"
-    if mod_name in sys.modules:
-        return sys.modules[mod_name]
+    cached = sys.modules.get(mod_name)
+    # Some test files stub capture modules at collection time (no __file__); load the real one.
+    if cached is not None and getattr(cached, "__file__", None) is not None:
+        return cached
     spec = importlib.util.spec_from_file_location(mod_name, filepath)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        # Never leave a half-initialised module cached for the next caller.
+        sys.modules.pop(mod_name, None)
+        raise
     return mod
 
 

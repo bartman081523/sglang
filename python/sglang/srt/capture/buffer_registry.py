@@ -49,6 +49,57 @@ def _intervention_scratch_rows(*, cfg_max_batch_size: int, max_req_pool_size: in
     return max(cfg_max_batch_size, max_req_pool_size or 0) * get_parallel().attn_dp_size
 
 
+def _intervention_graph_rows(model: nn.Module) -> int:
+    """Largest token-row count a captured prefill graph or DSV4 replay-tail graph presents to a hook.
+
+    Reads the resolved prefill bucket list and the tail runner's bound, never defaults, so the
+    shared scratch covers every captured shape (BUG-151); 0 when neither kind of graph is captured.
+    """
+    from sglang.srt.runtime_context import get_exec
+
+    rows = 0
+    graph_cfg = get_exec().graph.cuda_graph_config
+    if graph_cfg is not None and graph_cfg.prefill.backend not in (None, "disabled"):
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            get_prefill_num_tokens_to_capture,
+        )
+
+        buckets = get_prefill_num_tokens_to_capture(graph_cfg.prefill.bs or [])
+        rows = max(buckets, default=0)
+    tail = getattr(getattr(model, "model", model), "decoder_replay_tail", None)
+    if tail is not None:
+        rows = max(rows, tail.runner.max_rows)
+    return rows
+
+
+def _shared_scratch(
+    *, rows: int, hidden_size: int, device: torch.device, shared_expert: bool
+) -> dict[str, torch.Tensor]:
+    """One scratch set aliased into every layer: hooks run one at a time and finish with it on return.
+
+    The shared-expert hook runs on the alt stream concurrently with routed experts, so it gets
+    its own tensors; its output buffer stays live until that layer's shared experts read it.
+    One set serves all layers because each dual-stream layer joins the alt stream before the MoE
+    combine (main ``wait_stream(alt)`` in forward_normal_dual_stream), so layer L's reads finish first.
+    """
+    from sglang.srt.capture.intervention import MAX_DIRS
+
+    f32 = dict(dtype=torch.float32, device=device)
+    bufs = {
+        "_residual_hs_f32": torch.zeros(rows, hidden_size, **f32),
+        "_residual_projs": torch.zeros(rows, MAX_DIRS, **f32),
+        "_residual_correction": torch.zeros(rows, hidden_size, **f32),
+        "_pre_attn_proj": torch.zeros(rows, **f32),
+    }
+    if shared_expert:
+        bufs["_shared_expert_hs_f32"] = torch.zeros(rows, hidden_size, **f32)
+        bufs["_shared_expert_proj"] = torch.zeros(rows, **f32)
+        bufs["_shared_expert_out"] = torch.zeros(
+            rows, hidden_size, dtype=torch.bfloat16, device=device
+        )
+    return bufs
+
+
 def register_capture_buffers(
     model: nn.Module,
     control_path: Path | None = None,
@@ -693,12 +744,30 @@ def register_intervention_buffers(
     hidden_size = getattr(config, "hidden_size", 4096)
 
     # Scratch covers every decode-graph shape (graph batch <= req pool size; DP attention gathers
-    # attn_dp ranks' rows); larger eager forwards use the allocating fallback (BUG-151).
-    max_tokens_interv = _intervention_scratch_rows(
+    # attn_dp ranks' rows) and every captured prefill / replay-tail bucket; larger eager forwards
+    # use the allocating fallback (BUG-151).
+    decode_rows = _intervention_scratch_rows(
         cfg_max_batch_size=cfg.get("max_batch_size", 256),
         max_req_pool_size=max_req_pool_size,
     )
-    logger.info("[intervention] scratch rows=%d (larger eager forwards: allocating fallback)", max_tokens_interv)
+    graph_rows = _intervention_graph_rows(model)
+    max_tokens_interv = max(decode_rows, graph_rows)
+    logger.info(
+        "[intervention] shared scratch rows=%d (decode %d, prefill/tail graphs %d; larger eager "
+        "forwards: allocating fallback)",
+        max_tokens_interv, decode_rows, graph_rows,
+    )
+    first_param = next(model.parameters())
+    # Only unfused shared experts run the hook; fused ones (e.g. GLM-5.3) keep shared_experts=None.
+    any_unfused_shared_experts = any(
+        getattr(getattr(layer, "mlp", None), "shared_experts", None) is not None for layer in layers
+    )
+    shared = _shared_scratch(
+        rows=max_tokens_interv,
+        hidden_size=hidden_size,
+        device=first_param.device,
+        shared_expert=any_unfused_shared_experts,
+    )
 
     for layer in layers:
         # shared_expert buffers default to None for intervention.py None checks
@@ -762,22 +831,9 @@ def register_intervention_buffers(
         # Backward compat
         layer._residual_dirs = layer._residual_dirs_p[0]
         layer._residual_alphas = layer._residual_alphas_p[0]
-        # intervention_pre_moe scratch buffers (residual intervention sees gathered tokens)
-        layer.register_buffer(
-            "_residual_hs_f32",
-            torch.zeros(max_tokens_interv, hidden_size, dtype=torch.float32, device=dev),
-            persistent=False,
-        )
-        layer.register_buffer(
-            "_residual_projs",
-            torch.zeros(max_tokens_interv, MAX_DIRS, dtype=torch.float32, device=dev),
-            persistent=False,
-        )
-        layer.register_buffer(
-            "_residual_correction",
-            torch.zeros(max_tokens_interv, hidden_size, dtype=torch.float32, device=dev),
-            persistent=False,
-        )
+        # intervention_pre_moe scratch: aliases of the shared set (residual hooks see gathered tokens)
+        for name in ("_residual_hs_f32", "_residual_projs", "_residual_correction"):
+            layer.register_buffer(name, shared[name], persistent=False)
 
         # intervention_post_layer: multi-direction post-layer subtraction, profiled
         layer.register_buffer(
@@ -809,22 +865,11 @@ def register_intervention_buffers(
             )
             moe._shared_expert_direction = moe._shared_expert_direction_p[0]
             moe._shared_expert_alpha = moe._shared_expert_alpha_p[0:1]
-            # Scratch buffers — shared across profiles
-            moe.register_buffer(
-                "_shared_expert_hs_f32",
-                torch.zeros(max_tokens_interv, hidden_size, dtype=torch.float32, device=dev),
-                persistent=False,
-            )
-            moe.register_buffer(
-                "_shared_expert_proj",
-                torch.zeros(max_tokens_interv, dtype=torch.float32, device=dev),
-                persistent=False,
-            )
-            moe.register_buffer(
-                "_shared_expert_out",
-                torch.zeros(max_tokens_interv, hidden_size, dtype=torch.bfloat16, device=dev),
-                persistent=False,
-            )
+            # Scratch: aliases of the shared shared-expert set (shared across profiles and layers);
+            # stays None when no layer runs the hook, which then returns early.
+            if "_shared_expert_hs_f32" in shared:
+                for name in ("_shared_expert_hs_f32", "_shared_expert_proj", "_shared_expert_out"):
+                    moe.register_buffer(name, shared[name], persistent=False)
 
         registered_count += 1
 
@@ -853,17 +898,11 @@ def register_intervention_buffers(
             # Backward compat views into profile[0]
             layer._pre_attn_direction = layer._pre_attn_direction_p[0]
             layer._pre_attn_alpha = layer._pre_attn_alpha_p[0:1]
-            # Scratch buffers — shared across profiles
-            layer.register_buffer(
-                "_pre_attn_proj",
-                torch.zeros(max_tokens_interv, dtype=torch.float32, device=dev),
-                persistent=False,
-            )
+            # Scratch: aliases of the shared set (shared across profiles and layers)
+            layer.register_buffer("_pre_attn_proj", shared["_pre_attn_proj"], persistent=False)
             if layer._residual_hs_f32 is None:
                 layer.register_buffer(
-                    "_residual_hs_f32",
-                    torch.zeros(max_tokens_interv, hidden_size, dtype=torch.float32, device=dev),
-                    persistent=False,
+                    "_residual_hs_f32", shared["_residual_hs_f32"], persistent=False
                 )
 
             pre_attn_count += 1
@@ -871,6 +910,17 @@ def register_intervention_buffers(
     pre_attn_rank = _register_pre_attn_multi(
         layers, cfg=cfg, profiles=profiles, n_profiles=n_profiles,
         hidden_size=hidden_size, rows=max_tokens_interv, any_pre_attn=any_profile_has_pre_attn,
+    )
+
+    from sglang.srt.capture.intervention import GciState, set_gci_state
+
+    set_gci_state(
+        GciState(
+            device=first_param.device,
+            hidden_size=hidden_size,
+            n_profiles=n_profiles,
+            n_experts=n_experts,
+        )
     )
 
     # Store profile mapping on model for watcher and Phase 2 dispatch

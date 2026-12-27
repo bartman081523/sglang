@@ -1115,6 +1115,7 @@ class ModelRunner:
                 from sglang.srt.capture.buffer_registry import decoder_replay_tail_active
                 from sglang.srt.capture.config import validate_intervention_runtime
                 from sglang.srt.capture.intervention_watcher import start_watcher
+                from sglang.srt.runtime_context import get_disagg
 
                 _graph_cfg = get_exec().graph.cuda_graph_config
                 validate_intervention_runtime(
@@ -1122,6 +1123,11 @@ class ModelRunner:
                         _graph_cfg.prefill.backend if _graph_cfg is not None else None
                     ),
                     decoder_tail_graph_active=decoder_replay_tail_active(self.model),
+                    graph_mode=envs.SGLANG_ENABLE_INTERVENTION_GRAPHS.get(),
+                    speculative_algorithm=get_spec().speculative_algorithm,
+                    attn_dp_size=get_parallel().attn_dp_size,
+                    disaggregation_mode=get_disagg().disaggregation_mode,
+                    two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
                 )
                 start_watcher(self.model)
                 logger.info("[intervention] Intervention system initialized (hot-reload active)")
@@ -2115,6 +2121,10 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        from sglang.srt.capture.intervention import set_forward_profile
+
+        # Graph replays read the intervention profile from a device buffer; write it before any dispatch.
+        set_forward_profile(forward_batch.intervention_profile_idx)
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)

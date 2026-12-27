@@ -88,7 +88,7 @@ def test_moe_gate_captures_routing_before_every_logits_return():
     walk(fwd.body, False, False)
 
 
-# --- R3: no hook early return goes uncounted ----------------------------------------------
+# --- no hook early return goes uncounted --------------------------------------------------
 
 
 class _Owed:
