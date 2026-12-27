@@ -24,3 +24,33 @@ effect is not pre-attention steering alone. Tests: `test_spr_core.py`, `test_bak
 `test_bake_preattn_glm53_bf16arm.py` (synthetic tensors only).
 
 Limitation: serving a baked checkpoint on unmodified upstream SGLang was not tested.
+
+## Commands
+
+FP8 route (vendor FP8 checkpoint in, baked FP8 checkpoint out):
+
+```
+python repro/bake/bake_preattn_glm53_spr.py --src /path/to/GLM-5.3-FP8 --out /path/to/new_dir \
+  --control /path/to/control.json --control-sha256 <sha256> \
+  --direction /path/to/directions.pt --direction-sha256 <sha256> [--report-only]
+```
+
+BF16 route (BF16 checkpoint edited exactly, then requantized to the vendor FP8 layout):
+
+```
+python repro/bake/bake_preattn_glm53_bf16arm.py --bf16-src /path/to/GLM-5.3-BF16 --bf16-index-sha256 <sha256> \
+  --fp8-ref /path/to/GLM-5.3-FP8 --fp8-index-sha256 <sha256> --out /path/to/new_dir --mode edited \
+  --control /path/to/control.json --control-sha256 <sha256> \
+  --direction /path/to/directions.pt --direction-sha256 <sha256> [--report-only] [--device cpu]
+```
+
+`--mode unedited` (no control/direction) builds the unedited requantization, the control for the BF16 route.
+`--report-only` decides every tensor and writes the report without writing shards. `--out` must not exist. Exit codes
+of the FP8 route: 0 done, 2 refused (bad arguments, pins or a control that is not pre-attention steering alone),
+3 a tensor had no qualifying candidate (report written, no shards), 4 post-write verification failed.
+
+## Checking a bake
+
+Serve the baked directory with this tree and a no-op control (same flags as the runtime runs), and compare it with
+the runtime hook (unbaked weights, the same control) on the same prompts: token agreement, first-token logprobs, the
+behaviour rates, and both against the unedited requantization (BF16 route) or the vendor checkpoint (FP8 route).

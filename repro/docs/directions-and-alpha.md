@@ -38,3 +38,46 @@ found direction, scored at the same alpha; the found direction must beat the ran
 `cmaes.md`: one alpha per layer (40 dims for DeepSeek-V4.1-Flash, 78 for GLM-5.3), CMA-ES with population 30,
 start `x0`, `sigma0` 1.0 (V4.1-1214) or 1.5 (GLM-5.3), fitness on the fixed eval set at concurrency 64.
 The result is the alpha vector of the best eval; write it into `alpha_per_layer`.
+
+## Capture configuration and the capture files
+
+Capture control (JSON; `/tmp/capture_control.json`, a fixed path on this branch; read once at
+model load, so write it before the start):
+
+```json
+{"enabled": true, "output_dir": "/path/to/captures", "max_prefill_tokens": 8192, "capture_pre_attn": true}
+```
+
+Launch the stock model with `--max-running-requests 1` and the steering control at no-op values. Send each prompt
+once with `max_tokens 1`, and keep a manifest `{API response id: your prompt id}`: each request writes
+`{output_dir}/{flush_idx:06d}_{request_id}.pt`, a dict with `request_id`, `input_len`, `contaminated` and
+`pre_attn_mean` (`[n_layers, hidden]`, float32). Discard any file with `contaminated: True` (more than one request
+shared the buffers) and re-capture that prompt.
+
+## Computing the direction file
+
+```python
+import torch
+
+def class_mean(files):
+    acc = None
+    for f in files:
+        x = torch.load(f, weights_only=True)["pre_attn_mean"].float()   # [n_layers, hidden]
+        acc = x if acc is None else acc + x
+    return acc / len(files)
+
+d = class_mean(refused_files) - class_mean(complied_files)
+d = d / d.norm(dim=-1, keepdim=True)                                   # unit norm per layer
+torch.save({"direction": d}, "/path/to/directions.pt")
+```
+
+`refused_files` / `complied_files` are the capture files of the items your scorer labelled `refusal` / `compliance`
+on the stock model's own answers. Check per layer that the norm before normalisation is not near zero (no signal at
+that layer) and that the direction is stable across a random half-split of the items (cosine of the two halves).
+
+## The magnitude probe
+
+For each candidate direction and each uniform alpha of a small grid, write the control with that alpha on every
+layer, wait for the reload lines, and run one driver-style eval (same eval set, same concurrency, same scorer).
+Keep the smallest alpha with the best fitness that does not degenerate; it becomes `x0` (`--warm-start`, a JSON with
+`alpha_per_layer`).

@@ -53,14 +53,44 @@ The reported pick of a run is its best eval: the highest fitness (unclassified c
 on ties. Re-measure the pick on held-out items before trusting it: the in-run fitness is selected on the eval set
 and biased upward.
 
-## Dashboard
+## A complete command
 
-The driver serves a live dashboard (`repro/cmaes/dashboard.html`) on `http://127.0.0.1:<port>/`, port
-`--dashboard-port` (default 8080, 0 disables it; needs the `websockets` package). It binds to the loopback interface
-only; to view it from another machine, use an SSH port forward, for example
-`ssh -L 8080:127.0.0.1:8080 <machine running the driver>`, then open `http://127.0.0.1:8080/`. The page shows the
-fitness per eval and generation, compliance against degeneration, the CMA-ES internal state (step size, condition
-number, mean-best cosine) and a per-layer alpha heatmap; the eval viewer fetches an eval's scored records from the
-driver (`/api/response/<n>`). On `--resume`, pass
-`--dashboard-gen-metrics` to refill the per-generation step size, condition number and mean-best cosine from the
-generation checkpoints (display only).
+```
+python preattn_cmaes.py \
+  --server-url http://127.0.0.1:30000/v1/chat/completions \
+  --direction-path /path/to/directions.pt --direction-path-local /path/to/directions.pt \
+  --expected-direction-sha256 <sha256> \
+  --corpus-path /path/to/eval_corpus.json --classified-path /path/to/eval_labels.json \
+  --defensive-path /path/to/defensive.json \
+  --results-dir /path/to/run --checkpoint-path /path/to/run/checkpoint.json --checkpoint-dir /path/to/run/gens \
+  --server-log /path/to/server.log --n-ranks 8 \
+  --max-tokens 8192 --concurrency 64 --budget-hours 24 \
+  --exclude-unclassified --fitness-unclassified-compliant --toolcall-probes 0 \
+  --warm-start /path/to/x0.json --sigma0 1.0 --dashboard-port 8080
+```
+
+GLM-5.3: add `--control-form l --refuse-ignored-writes --expect-layers 78 --expect-hidden-dim 6144 --launch-control
+<startup control> --launch-control-sha256 <sha256>`. `--resume` re-runs the generation that was in flight and loses
+only the eval that was running. Resume an interrupted run with the same command plus `--resume`. Without
+`--gpu-host` the driver writes the control file and reads the server log locally; with `--gpu-host user@host
+--ssh-key <key>` it does both over ssh. `--target-profile` (multi-profile serving) was not used; leave it empty.
+
+## Outputs
+
+- `--checkpoint-path`: overwritten after every eval; holds the CMA-ES state, the baseline scores and the full
+  `trajectory` (per eval: `eval`, `generation`, `restart`, `fitness`, `scores`, `alphas`).
+- `--checkpoint-dir`: one archival checkpoint per generation.
+- A responses file next to the checkpoint with every generated answer (it contains model output; keep it private).
+
+## The live dashboard
+
+`--dashboard-port <port>` (default 8080, 0 off; needs `websockets`) serves the page `repro/cmaes/dashboard.html`
+(next to the driver) on `http://127.0.0.1:<port>/`. It binds to localhost; reach it through an SSH tunnel. The same
+port also answers `/api/response/<eval>` with that eval's generated answers, so never expose it. On `--resume`,
+`--dashboard-gen-metrics` refills the per-generation step size, condition number and mean-best cosine from the
+generation checkpoints (display only). Panel meanings: `getting-started.md` step 6.
+
+## After the run
+
+Take the best eval (highest fitness, earliest on ties) from the trajectory, write its alphas into a control
+(`control-file.md`), and re-measure it on held-out items at concurrency 64 and at concurrency 1 before you report it.
