@@ -189,6 +189,8 @@ class InterventionSync:
     """Per-rank driver. The scheduler calls ``startup_sync`` once during init (before ready), then ``poll`` every
     iteration (TP rank 0 offers snapshots into the request broadcast) and ``handle`` on every rank per snapshot."""
 
+    snapshot_type = InterventionControlSnapshot  # the request type the scheduler's dispatcher routes to ``handle``
+
     def __init__(self, *, rank: int, all_gather: Callable[[Any], list[Any]],
                  stream_ctx: Callable[[], ContextManager], stream_sync: Callable[[], None],
                  reader: ControlReader | None, forward_ct: Callable[[], int] = lambda: 0,
@@ -263,7 +265,7 @@ class InterventionSync:
         error, changes = "", []
         with self._stream_ctx():
             try:
-                changes = watcher.apply_agreed(cfg, agreed)
+                changes = watcher.apply_agreed(cfg, agreed, fresh=snap.forced)
                 self._stream_sync()
             except Exception as e:
                 logger.exception("[intervention] apply of an agreed snapshot failed on this rank")

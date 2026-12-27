@@ -104,11 +104,12 @@ def _snap(path: Path, forced=False):
 class Rank:
     """One simulated TP rank: its own model buffers and its own copy of the watcher's per-process state."""
 
-    def __init__(self, rank, path):
+    def __init__(self, rank, path, reg_path=None):
         wt, br = _wt(), _MODS["buffer_registry"]
         self.rank = rank
         self.model = _make_mock_model(types.SimpleNamespace(hidden_size=H, n_routed_experts=8), n_layers=3)
-        br.register_intervention_buffers(self.model, control_path=path)
+        # reg_path: this rank's registration read saw a different control than its later start_watcher read.
+        br.register_intervention_buffers(self.model, control_path=reg_path or path)
         with self.active():
             wt.start_watcher(self.model, config_path=path)
             assert wt.agreed_mode()
@@ -816,3 +817,68 @@ def test_first_forward_is_logged_and_identical_on_every_rank(world, caplog):
     _run(world, _snap(world.path), caplog)  # the refusal line carries it too
     for r in world.ranks:
         assert len(r.lines) == 1 and "first_forward=1235" in r.lines[0] and "Failed to parse config" in r.lines[0]
+
+
+# ---- BUG-269 follow-up: the startup sync re-derives every section, not only pre_attn ---------------------------
+
+def _all_buffers(rank):
+    """Every intervention table on the rank's model, by qualified name (scratch buffers excluded)."""
+    out = {}
+    for mname, mod in rank.model.named_modules():
+        items = list(vars(mod).items()) + list(mod.named_buffers(recurse=False))
+        for k, v in items:
+            if k.startswith("_") and k.endswith("_p") and isinstance(v, torch.Tensor):
+                out[f"{mname}.{k}"] = v.clone()
+    assert out, "no intervention tables found"
+    return out
+
+
+def test_startup_sync_rederives_every_section_from_the_agreed_bytes(tmp_path, caplog):
+    """Rank 5 registered from X but took Y as its diff base (a write between its two init reads). After the
+    startup sync on Y, all 8 ranks are bit-identical in every intervention table; a section enabled in X and
+    disabled in Y is zeroed everywhere."""
+    caplog.set_level(logging.INFO)
+    Ds = _orth(3, seed=3)
+    f0 = _save(tmp_path / "d0.pt", {i: Ds[i][0] for i in range(3)})
+    g = torch.Generator().manual_seed(21)
+    g1 = _save(tmp_path / "g1.pt", {i: torch.randn(8, generator=g) for i in range(3)})
+    g2 = _save(tmp_path / "g2.pt", {i: torch.randn(8, generator=g) for i in range(3)})
+    r1 = _save(tmp_path / "r1.pt", {i: torch.randn(H, generator=g) for i in range(3)})
+
+    def cfg(gate_path, gate_alpha, residual_on):
+        c = _cfg([{"path": f0, "alpha": 1.0}])
+        c["gate_offset"] = {"enabled": True, "directions": [{"path": gate_path, "alpha": gate_alpha}]}
+        c["residual_direction"] = {"enabled": residual_on, "directions": [{"path": r1, "alpha": 0.5}]}
+        return c
+
+    x, y = tmp_path / "x.json", tmp_path / "intervention_control.json"
+    _write(x, cfg(g1, 1.0, True))
+    _write(y, cfg(g2, 2.0, False))
+    ranks = [Rank(r, y, reg_path=x if r == 5 else None) for r in range(N_RANKS)]
+    world = types.SimpleNamespace(path=y, ranks=ranks)
+    before = [_all_buffers(r) for r in ranks]
+    assert set(before[5]) == set(before[0])
+    assert any(not torch.equal(before[5][k], before[0][k]) for k in before[0]), "scenario: rank 5 must start split"
+    snap = _sy().ControlReader(path=y).read_startup()
+    _run(world, snap, caplog)
+    after = [_all_buffers(r) for r in ranks]
+    for r in range(N_RANKS):
+        bad = [k for k in after[0] if not torch.equal(after[r][k], after[0][k])]
+        assert not bad, (r, bad[:5])
+    res = [v for k, v in after[0].items() if k.endswith("._residual_alphas_p")]
+    assert res and all(not v.any() for v in res)  # enabled in X, disabled in Y: zeroed on every rank
+    gates = [v for k, v in after[0].items() if k.endswith("._gate_offset_alphas_p")]
+    assert gates and all(v[0, 0].item() == 2.0 for v in gates)  # Y's gate alpha on every rank
+    assert all(len(r.lines) == 1 and "Reloaded config" in r.lines[0] and "startup" in r.lines[0] for r in ranks)
+
+
+def test_scheduler_module_does_not_import_the_capture_package():
+    """scheduler.py must not import sglang.srt.capture at module level (it is imported lazily on agreed mode)."""
+    import ast
+
+    src = (REPO / "python" / "sglang" / "srt" / "managers" / "scheduler.py").read_text()
+    tree = ast.parse(src)
+    top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    names = [n.module or "" for n in top if isinstance(n, ast.ImportFrom)] + \
+            [a.name for n in top if isinstance(n, ast.Import) for a in n.names]
+    assert not [m for m in names if m.startswith("sglang.srt.capture")], names

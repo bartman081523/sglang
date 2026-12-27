@@ -419,7 +419,6 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.capture.control_snapshot import InterventionControlSnapshot
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -1928,7 +1927,6 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
-                (InterventionControlSnapshot, self.handle_intervention_snapshot),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
@@ -2035,6 +2033,11 @@ class Scheduler(
                 ),
             ]
         )
+        if self.intervention_sync is not None:
+            # Registered only on agreed-mode servers, so scheduler.py never imports the capture package itself.
+            self._request_dispatcher += TypeBasedDispatcher(
+                [(self.intervention_sync.snapshot_type, self.handle_intervention_snapshot)]
+            )
 
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.

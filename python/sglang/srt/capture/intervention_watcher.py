@@ -300,9 +300,12 @@ def validate_pre_attn(new_config: dict[str, Any]) -> dict[int, tuple[bool, str, 
     return out
 
 
-def apply_agreed(new_config: dict[str, Any], agreed_pre_attn: dict[int, tuple[bool, Any]]) -> list[str]:
+def apply_agreed(new_config: dict[str, Any], agreed_pre_attn: dict[int, tuple[bool, Any]], *,
+                 fresh: bool = False) -> list[str]:
     """Agreed mode, all-or-none per snapshot: if any profile is refused, only the refused profiles' pre_attn
-    alphas are zeroed and nothing else is applied, so ``_last_config`` stays the last applied config (D5)."""
+    alphas are zeroed and nothing else is applied, so ``_last_config`` stays the last applied config (D5).
+    ``fresh`` (the startup snapshot): every buffer is zeroed and every section re-derived against ``{}``, because each
+    rank's buffers and its ``_last_config`` came from separate rank-local reads at init (BUG-269 follow-up)."""
     global _last_config
     changes: list[str] = []
     with _lock:
@@ -313,6 +316,10 @@ def apply_agreed(new_config: dict[str, Any], agreed_pre_attn: dict[int, tuple[bo
             for p in sorted(refused):
                 _refuse_pre_attn(layers, changes, p, refused[p])
         else:
+            if fresh:
+                _zero_all_buffers(changes)
+                _zero_direction_tables()
+                _last_config = {}
             _apply_config_locked(new_config, changes, agreed_pre_attn)
             _last_config = new_config
     return changes
@@ -1032,6 +1039,20 @@ def _alphas_changed(new_dirs: list[dict], old_dirs: list[dict]) -> bool:
             if float(new_pla[k]) != float(old_pla.get(k, 0.0)):
                 return True
     return False
+
+
+def _zero_direction_tables() -> None:
+    """Startup sync only: also zero the direction tables (alphas alone already make them inert), so that after the
+    agreed re-derive every rank's tables are bit-identical, including sections the agreed config leaves disabled."""
+    model_inner = getattr(_model, "model", _model)
+    for layer in model_inner.layers:
+        gate = getattr(getattr(layer, "mlp", None), "gate", None)
+        moe = getattr(layer, "mlp", None)
+        for owner, name in ((gate, "_gate_offset_dirs_p"), (layer, "_residual_dirs_p"), (layer, "_post_layer_dirs_p"),
+                            (moe, "_shared_expert_direction_p"), (layer, "_pre_attn_direction_p"),
+                            (layer, "_pre_attn_dirs_p")):
+            if owner is not None and hasattr(owner, name):
+                getattr(owner, name).zero_()
 
 
 def _zero_all_buffers(changes: list[str]) -> None:
