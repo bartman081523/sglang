@@ -1,0 +1,6 @@
+# Build-time only (sglang's PEP 517 isolated build env; never installed into the venv).
+setuptools==84.2.1
+setuptools-rust==1.14.0
+setuptools-scm==10.3.4
+wheel==0.48.0
+torch==2.14.1
