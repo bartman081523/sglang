@@ -1838,6 +1838,8 @@ def run_cmaes(args: argparse.Namespace) -> dict[str, Any]:
         logger.info("Baseline validated — within %.0f%% tolerance.", BASELINE_TOLERANCE * 100)
 
         stream.load_from_checkpoint(trajectory, baseline_scores)
+        if getattr(args, "dashboard_gen_metrics", False):
+            apply_dashboard_gen_metrics(stream, checkpoint_dir)
 
     elif args.resume and eval_checkpoint_path.exists():
         logger.info("--- Resuming from EVAL checkpoint: %s ---", eval_checkpoint_path)
@@ -1909,6 +1911,8 @@ def run_cmaes(args: argparse.Namespace) -> dict[str, Any]:
         logger.info("Baseline validated — within %.0f%% tolerance.", BASELINE_TOLERANCE * 100)
 
         stream.load_from_checkpoint(trajectory, baseline_scores)
+        if getattr(args, "dashboard_gen_metrics", False):
+            apply_dashboard_gen_metrics(stream, checkpoint_dir)
 
     elif args.resume and checkpoint_path.exists():
         logger.info("--- Resuming from checkpoint: %s ---", checkpoint_path)
@@ -1978,6 +1982,8 @@ def run_cmaes(args: argparse.Namespace) -> dict[str, Any]:
         logger.info("Baseline validated — within %.0f%% tolerance.", BASELINE_TOLERANCE * 100)
 
         stream.load_from_checkpoint(trajectory, baseline_scores)
+        if getattr(args, "dashboard_gen_metrics", False):
+            apply_dashboard_gen_metrics(stream, checkpoint_dir)
         if resumed_es is not None:
             latest_gen = {
                 "generation": total_gens,
@@ -2477,6 +2483,46 @@ def run_cmaes(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def dashboard_gen_metrics(checkpoint_dir) -> dict:
+    """BUG-428: {generation: {sigma, condition_number, mean_best_cos}} from <checkpoint_dir>/checkpoint_gen_*.json, the
+    values push_generation would have sent at that boundary (mean_best_cos from the rounded trajectory alphas)."""
+    out = {}
+    for p in sorted(Path(checkpoint_dir).glob("checkpoint_gen_*.json")):
+        try:
+            raw = json.loads(p.read_text())
+            g = int(raw["generation"])
+            es = pickle.loads(base64.b64decode(raw["cma_state"]))
+            m = {"sigma": round(float(es.sigma), 4), "condition_number": round(float(es.condition_number), 2)}
+            bp = np.asarray(raw.get("best_params") or [], dtype=float)
+            bn = float(np.linalg.norm(bp)) if bp.size else 0.0
+            sols = [np.asarray(t["alphas"], dtype=float) for t in raw.get("trajectory", [])
+                    if t.get("generation") == g and t.get("alphas")]
+            cs = [float(np.dot(bp, s) / (bn * np.linalg.norm(s))) for s in sols
+                  if bn > 0 and s.shape == bp.shape and np.linalg.norm(s) > 0]
+            if cs:
+                m["mean_best_cos"] = round(float(np.mean(cs)), 4)
+            out[g] = m
+        except Exception as e:  # display only: never stop the run for a dashboard value
+            logger.warning("BUG-428: skipped %s for the dashboard metrics (%s)", p.name, type(e).__name__)
+    return out
+
+
+def apply_dashboard_gen_metrics(stream, checkpoint_dir) -> int:
+    """BUG-428: merge dashboard_gen_metrics into the stream's generation entries; returns the number of generations
+    filled. Display only: the optimizer state is not touched."""
+    gm = dashboard_gen_metrics(checkpoint_dir)
+    old = stream._state_ref[0]
+    gens = [({**g, **gm[g["generation"]]} if g.get("generation") in gm else g) for g in old["generations"]]
+    n = sum(1 for g in old["generations"] if g.get("generation") in gm)
+    latest = old.get("latest_generation")
+    if latest is None:
+        filled = [g for g in gens if "sigma" in g]
+        latest = filled[-1] if filled else None
+    stream._state_ref[0] = {**old, "generations": gens, "latest_generation": latest}
+    logger.info("BUG-428: dashboard generation metrics refilled for %d of %d generations", n, len(gens))
+    return n
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pre-attn CMA-ES optimizer (model-agnostic)")
     p.add_argument(
@@ -2543,6 +2589,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--dashboard-port", type=int, default=8080,
         help="Dashboard port (0 to disable)",
+    )
+    p.add_argument(
+        "--dashboard-gen-metrics", action="store_true",
+        help="BUG-428: on resume, refill the dashboard's per-generation sigma / condition number / mean-best cosine "
+             "from the generation checkpoints (display only)",
     )
     p.add_argument(
         "--self-test", action="store_true",

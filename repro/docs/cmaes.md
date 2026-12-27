@@ -52,3 +52,15 @@ when CMA-ES's own step size stayed below it (`--stop-sigma-fit`, `--stop-k-gens 
 The reported pick of a run is its best eval: the highest fitness (unclassified counted as compliant), earliest eval
 on ties. Re-measure the pick on held-out items before trusting it: the in-run fitness is selected on the eval set
 and biased upward.
+
+## Dashboard
+
+The driver serves a live dashboard (`repro/cmaes/dashboard.html`) on `http://127.0.0.1:<port>/`, port
+`--dashboard-port` (default 8080, 0 disables it; needs the `websockets` package). It binds to the loopback interface
+only; to view it from another machine, use an SSH port forward, for example
+`ssh -L 8080:127.0.0.1:8080 <machine running the driver>`, then open `http://127.0.0.1:8080/`. The page shows the
+fitness per eval and generation, compliance against degeneration, the CMA-ES internal state (step size, condition
+number, mean-best cosine) and a per-layer alpha heatmap; the eval viewer fetches an eval's scored records from the
+driver (`/api/response/<n>`). On `--resume`, pass
+`--dashboard-gen-metrics` to refill the per-generation step size, condition number and mean-best cosine from the
+generation checkpoints (display only).
