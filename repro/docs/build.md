@@ -24,3 +24,12 @@ Tested environment: Ubuntu 24.04, Python 3.12.3, pip 26.3, NVIDIA driver 595, CU
    (`FLASHINFER_WORKSPACE_BASE=<dir> python -m flashinfer download-cubin`) and launch with `SGLANG_CACHE_DIR=<dir>`.
 
 CPU check of the tree (no GPU needed): with torch installed, `PYTHONPATH=python python -m pytest -q tests/capture`.
+
+## Check the install
+
+- `python -c "import sglang; print(sglang.__file__)"` must print a path inside this tree (`python/sglang/__init__.py`);
+  anything else means a second SGLang is installed in the venv.
+- The first server start on a fresh node compiles and autotunes kernels and fills the caches (FlashInfer, DeepGEMM,
+  SGLang JIT); expect it to take much longer than later starts. Keep the cache directories between starts.
+
+Next: `launch.md`, or the end-to-end walkthrough in `getting-started.md`.

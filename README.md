@@ -11,14 +11,17 @@ activation statistics).
 | [`release/v41`](https://github.com/ela2342/sglang/tree/release/v41) | DeepSeek-V4.1-Flash |
 | [`release/glm53`](https://github.com/ela2342/sglang/tree/release/glm53) | GLM-5.3 (FP8 and BF16) |
 
-This is `release/v41`. The two lines are separate branches and are not merged.
+This is `release/v41`. The two model lines are separate branches; the experiments ran on them. The merge candidates
+`release/unified` and `release/unified-upstream` combine them (the second with a later upstream main); they are
+untested and not GPU-validated.
 
-**Start here: [`repro/README.md`](repro/README.md)**
+**Start here: [`repro/docs/getting-started.md`](repro/docs/getting-started.md)** (step-by-step walkthrough), then
+[`repro/README.md`](repro/README.md) (the kit and its limitations).
 
 - `repro/cmaes/`: the CMA-ES driver for the per-layer α, and the scorer interface stub
 - `repro/bake/`: baking the steering into FP8 weights (GLM-5.3)
 - `repro/pins/`: pinned package lists
-- `repro/docs/`: build, launch, control file, directions and α, CMA-ES, bake
+- `repro/docs/`: getting started (walkthrough), build, launch, control file, directions and α, CMA-ES, bake
 
 Code entry points:
 
