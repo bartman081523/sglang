@@ -35,12 +35,12 @@ def _class_methods(tree, cls_name):
     raise AssertionError(f"class {cls_name} not found")
 
 
-def _gate_calls(fn):
+def _gate_calls(fn, attr="gate"):
     for node in ast.walk(fn):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "gate"
+            and node.func.attr == attr
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "self"
         ):
@@ -53,10 +53,19 @@ def test_every_gpu_gate_call_passes_forward_batch():
     tree = ast.parse((_SRT / "models" / "deepseek_v2.py").read_text())
     methods = _class_methods(tree, "DeepseekV2MoE")
     checked = 0
-    for name in ("forward_normal", "forward_normal_dual_stream", "forward_deepep", "op_gate"):
+    # Upstream moved forward_normal's gate call into gate_and_topk; its call site must pass forward_batch too.
+    names = ("forward_normal", "forward_normal_dual_stream", "forward_deepep", "op_gate", "gate_and_topk")
+    for name in names:
+        if name not in methods:
+            continue
         for call in _gate_calls(methods[name]):
             checked += 1
             assert any(k.arg == "forward_batch" for k in call.keywords), f"{name}: self.gate() without forward_batch"
+    if "gate_and_topk" in methods:
+        routed = [c for n in names if n in methods for c in _gate_calls(methods[n], attr="gate_and_topk")]
+        assert routed, "no self.gate_and_topk() call found"
+        for call in routed:
+            assert any(k.arg == "forward_batch" for k in call.keywords), "self.gate_and_topk() without forward_batch"
     assert checked >= 4
 
 
@@ -198,7 +207,9 @@ def test_request_plumbing_carries_config_version():
     restores the un-versioned key (static check, the managers are not importable on CPU)."""
     tm = (_SRT / "managers" / "tokenizer_manager.py").read_text()
     sch = (_SRT / "managers" / "scheduler.py").read_text()
-    sb = (_SRT / "managers" / "schedule_batch.py").read_text()
+    # Req lives in managers/req.py since upstream split it out of schedule_batch.py.
+    req_py = _SRT / "managers" / "req.py"
+    sb = (req_py if req_py.exists() else _SRT / "managers" / "schedule_batch.py").read_text()
     io = (_SRT / "managers" / "io_struct.py").read_text()
     assert "intervention_config_version=_intervention_config_version()" in tm
     assert "intervention_config_version=recv_req.intervention_config_version" in sch
