@@ -1,4 +1,4 @@
-"""L1.2: Buffer size computation and guard conditions.
+"""Buffer size computation and guard conditions.
 
 Tests that register_capture_buffers() and register_intervention_buffers()
 compute correct tensor shapes and respect guard conditions (MLA, shared experts).

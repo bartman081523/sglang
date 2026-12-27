@@ -1,4 +1,4 @@
-"""Gate-offset and logit-floor interventions must apply the request's own profile (BUG-186, U10).
+"""Gate-offset and logit-floor interventions must apply the request's own profile (BUG-186).
 
 Each profile's routing-logit offset and floor must equal what a single-profile server with
 that profile as its only config would apply, bitwise.

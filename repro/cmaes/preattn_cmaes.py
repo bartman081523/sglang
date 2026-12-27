@@ -215,7 +215,7 @@ def load_eval_corpus(
 # probe / the noise floor; configure_control() then refuses anything incomplete):
 #   W1  disable_intervention() (global "enabled": false) refuses; no GLM write is ever globally disabled;
 #   W2  every base / alpha-0 write is EXACTLY the pinned launch-control bytes (base_config: globally enabled, pre_attn
-#       enabled on the LAUNCH CONTROL's direction (G1), alpha 0.0 on every layer), whatever the run direction is (a
+#       enabled on the LAUNCH CONTROL's direction, alpha 0.0 on every layer), whatever the run direction is (a
 #       base is never written on another direction's path); evaluate() writes base_config() for an
 #       all-zero candidate (control_config), and an all-zero config on any other path / with other bytes refuses;
 #   W3  candidate_to_config emits an explicit alpha for EVERY layer (zeros included) with pre_attn enabled, never
@@ -330,7 +330,7 @@ def configure_control_from_args(args: argparse.Namespace) -> None:
 
 def base_config() -> dict:
     """W2: THE base (alpha-0) config of the GLM control path = the launch-control form L on the launch
-    control's direction (G1), whatever the run direction is. Built by the W3 builder from zeros; refused unless it is
+    control's direction, whatever the run direction is. Built by the W3 builder from zeros; refused unless it is
     the L form AND its bytes equal the pinned launch-control file (sha LAUNCH_CONTROL_SHA256) exactly."""
     g = _guard()
     if CONTROL_FORM != "l" or not LAUNCH_CONTROL_DIRECTION:
@@ -353,7 +353,7 @@ def _all_zero(config: dict) -> bool:
 
 def control_config(candidate: np.ndarray, direction_path: str, target_profile: str = "") -> dict:
     """The config an evaluation writes: legacy = candidate_to_config (unchanged); GLM = base_config() (the exact
-    launch-control bytes on G1) for an all-zero candidate, else candidate_to_config on the run direction."""
+    launch-control bytes on the launch control's direction) for an all-zero candidate, else candidate_to_config on the run direction."""
     if CONTROL_FORM == "l":
         cfg = candidate_to_config(candidate, direction_path, target_profile)
         return base_config() if _all_zero(cfg) else cfg
@@ -452,7 +452,7 @@ def pre_write_checks(config: dict, args: argparse.Namespace) -> None:
                 or list(apl) != [str(i) for i in range(N_LAYERS)]):
             raise g.ControlGuardRefusal(f"{g.REFUSED}: BUG-224 W3: config is not flat with pre_attn enabled and an "
                                         f"explicit alpha for each of the {N_LAYERS} layers")
-        if _all_zero(config):  # W2: a base is only ever the exact launch-control bytes on G1
+        if _all_zero(config):  # W2: a base is only ever the exact launch-control bytes on the launch control's direction
             from cmaes_common import _config_bytes
             if pa.get("direction_path") != LAUNCH_CONTROL_DIRECTION or _config_bytes(config) != LAUNCH_CONTROL_BYTES:
                 raise g.ControlGuardRefusal(f"{g.REFUSED}: BUG-224 W2: an alpha-0 config that is not the exact "
@@ -477,7 +477,7 @@ def pre_write_checks(config: dict, args: argparse.Namespace) -> None:
 
 def apply_base(args: argparse.Namespace) -> dict:
     """Return-to-base write before a baseline eval. legacy (default, V4.1): the global disable through the BUG-169
-    wait, exactly as before. l (GLM, BUG-224 W1/W2): base_config() (the launch-control bytes on G1), guarded."""
+    wait, exactly as before. l (GLM, BUG-224 W1/W2): base_config() (the launch-control bytes on the launch control's direction), guarded."""
     if CONTROL_FORM == "l":
         cfg = base_config()
         return apply_config(lambda: write_config(cfg, args.gpu_host, args.ssh_key), args, config=cfg)

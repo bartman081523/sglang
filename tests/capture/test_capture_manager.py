@@ -1,4 +1,4 @@
-"""L1.3: Capture manager _kv_rank default regression.
+"""Capture manager _kv_rank default regression.
 
 Regression test for the bug at capture_manager.py:26 where the module-level
 _kv_rank default was 1024 instead of 0.
