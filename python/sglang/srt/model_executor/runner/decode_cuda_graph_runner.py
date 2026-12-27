@@ -777,11 +777,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _cache_loc_dtype(self):
         return self.backend.cache_loc_dtype
 
-    def _make_graph_key(self, size, variant_label=None, attention_variant=None):
+    def _make_graph_key(
+        self, size, variant_label=None, attention_variant=None,
+        intervention_profile_idx=0,
+    ):
         return ShapeKey(
             size=size,
             variant_label=variant_label,
             attention_variant=attention_variant,
+            intervention_profile_idx=intervention_profile_idx,
         )
 
     def _with_logits_variant(self, key, logits_variant: Optional[str]):
@@ -838,6 +842,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return "lora"
         return "nolora"
+
+    def _resolve_intervention_variant(self, forward_batch: ForwardBatch) -> int:
+        return forward_batch.intervention_profile_idx
 
     @classmethod
     def decode_graph_gather_requirements(cls, model_runner) -> tuple[bool, bool]:
@@ -1358,6 +1365,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else reversed(self.capture_bs)
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
+        _model_inner = getattr(self.model_runner.model, "model", self.model_runner.model)
+        n_profiles = getattr(_model_inner, "_intervention_n_profiles", 1)
+        intervention_variants = range(n_profiles)
         for bs in capture_range:
             attention_variants = (
                 self.attention_graph_variants.capture_labels
@@ -1385,21 +1395,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 attention_variant,
                                 logits_variant,
                             )
-                            with (
-                                capture_logits_variant(logits_variant),
-                                self.backend.prepare_capture_forward(
-                                    self.model_runner.model,
-                                    enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self.captured_req_width,
-                                    tp_group=get_parallel().tp_group,
-                                ) as forward,
-                            ):
-                                self.capture_one_shape(
-                                    bs,
-                                    forward,
-                                    variant_label,
-                                    attention_variant,
-                                )
+                            for intervention_idx in intervention_variants:
+                                with (
+                                    capture_logits_variant(logits_variant),
+                                    self.backend.prepare_capture_forward(
+                                        self.model_runner.model,
+                                        enable_compile=bs in self.compile_bs,
+                                        num_tokens=bs * self.captured_req_width,
+                                        tp_group=get_parallel().tp_group,
+                                    ) as forward,
+                                ):
+                                    self.capture_one_shape(
+                                        bs,
+                                        forward,
+                                        variant_label,
+                                        attention_variant,
+                                        intervention_profile_idx=intervention_idx,
+                                    )
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1408,6 +1420,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
+        intervention_profile_idx: int = 0,
     ):
         num_tokens = size * self.captured_req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
@@ -1421,6 +1434,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
+        forward_batch.intervention_profile_idx = intervention_profile_idx
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1521,6 +1535,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         self._capture_graph_size(bs=bs, num_tokens=num_tokens),
                         variant_label,
                         attention_variant,
+                        intervention_profile_idx=intervention_profile_idx,
                     ),
                     get_capture_logits_variant(),
                 )
@@ -1633,7 +1648,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
             self._replay_graph_key = self._with_logits_variant(
-                self._make_graph_key(graph_size_key, variant_label, attention_variant),
+                self._make_graph_key(
+                    graph_size_key, variant_label, attention_variant,
+                    intervention_profile_idx=self._resolve_intervention_variant(forward_batch),
+                ),
                 self._resolve_logits_variant(
                     forward_batch,
                     padded=self._replay_pads_rows(
@@ -1752,7 +1770,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 attention_variant, taken=early_staged
             )
         self._replay_graph_key = self._with_logits_variant(
-            self._make_graph_key(graph_size_key, variant_label, attention_variant),
+            self._make_graph_key(
+                graph_size_key, variant_label, attention_variant,
+                intervention_profile_idx=self._resolve_intervention_variant(forward_batch),
+            ),
             self._resolve_logits_variant(
                 forward_batch,
                 padded=self._replay_pads_rows(

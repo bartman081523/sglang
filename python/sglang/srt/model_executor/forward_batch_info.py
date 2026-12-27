@@ -556,6 +556,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_is_final_cpu: Optional[List[bool]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
+    # For intervention profiles (default 0 = backward compat / baseline)
+    intervention_profile_idx: int = 0
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
     # A one-request batch's committed KV length, which can lag one verify: a host-side
@@ -1042,6 +1044,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
+            intervention_profile_idx=batch.reqs[0].intervention_profile_idx if batch.reqs else 0,
             rids=[req.rid for req in batch.reqs],
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None

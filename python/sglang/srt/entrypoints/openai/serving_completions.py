@@ -112,6 +112,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
         # Resolve LoRA adapter from model parameter or explicit lora_path
         lora_path = self._resolve_lora_path(request.model, request.lora_path)
+        intervention_profile_idx = self._resolve_intervention_profile(request.model)
 
         adapted_request = GenerateReqInput(
             **prompt_kwargs,
@@ -122,6 +123,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
             return_text_in_logprobs=True,
             stream=request.stream,
             lora_path=lora_path,
+            intervention_profile_idx=intervention_profile_idx,
             bootstrap_host=request.bootstrap_host,
             bootstrap_port=request.bootstrap_port,
             bootstrap_room=request.bootstrap_room,

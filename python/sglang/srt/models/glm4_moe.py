@@ -850,6 +850,18 @@ class Glm4MoeDecoderLayer(nn.Module):
             capture=capture_output,
         )
 
+        # capture_pre_attn: record hidden state at post-attention-layernorm, pre-MLA
+        if hasattr(self, "_capture_pre_attn_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_attn, capture_slots
+
+            capture_pre_attn(self, hidden_states, capture_slots(forward_batch))
+
+        # intervention_pre_attn: rank-1 direction subtraction (in-place)
+        if hasattr(self, "_pre_attn_direction"):
+            from sglang.srt.capture.intervention import apply_pre_attn_direction
+
+            hidden_states = apply_pre_attn_direction(self, hidden_states, forward_batch)
+
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -859,8 +871,29 @@ class Glm4MoeDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
+        if hasattr(self, "_capture_pre_moe_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_moe, capture_slots
+
+            capture_pre_moe(self, hidden_states, capture_slots(forward_batch))
+
+        if hasattr(self, "_residual_dirs"):
+            from sglang.srt.capture.intervention import apply_residual_direction
+
+            hidden_states = apply_residual_direction(self, hidden_states, forward_batch)
+
         hidden_states = self.mlp(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+
+        if hasattr(self, "_residual_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_residual, capture_dla, capture_slots
+
+            capture_residual(self, hidden_states, capture_slots(forward_batch))
+            capture_dla(self, hidden_states, capture_slots(forward_batch))
+
+        if hasattr(self, "_post_layer_dirs"):
+            from sglang.srt.capture.intervention import apply_post_layer_direction
+
+            hidden_states = apply_post_layer_direction(self, hidden_states, forward_batch)
 
         return hidden_states
 

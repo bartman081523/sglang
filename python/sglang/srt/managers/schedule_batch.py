@@ -445,6 +445,8 @@ class Req(ReqDllmMixin):
         stream: bool = False,
         origin_input_ids_unpadded: Optional[array[int]] = None,
         lora_id: Optional[str] = None,
+        intervention_profile_idx: int = 0,
+        intervention_config_version: str = "",
         input_embeds: Optional[List[List[float]]] = None,
         positional_embed_overrides: Optional[PositionalEmbeds] = None,
         token_type_ids: List[int] = None,
@@ -483,6 +485,7 @@ class Req(ReqDllmMixin):
     ):
         # Input and output info
         self.rid = rid
+        self.origin_input_text = origin_input_text
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
@@ -567,11 +570,19 @@ class Req(ReqDllmMixin):
             extra_key = (
                 extra_key or ""
             ) + lora_id  # lora_id is concatenated to the extra key
+        from sglang.srt.capture.config import intervention_extra_key
+
+        extra_key = intervention_extra_key(
+            extra_key,
+            profile_idx=intervention_profile_idx,
+            config_version=intervention_config_version,
+        )
 
         self.extra_key = extra_key
         self.cache_salt = cache_salt or None
         self._user_cache_salt = self.cache_salt
         self.lora_id = lora_id
+        self.intervention_profile_idx = intervention_profile_idx
         self.routing_key = routing_key
 
         # Lazy extra buffer + spec: False when the finishing verify wrote the

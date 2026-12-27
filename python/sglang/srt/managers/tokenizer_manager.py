@@ -237,6 +237,13 @@ _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
 logger = logging.getLogger(__name__)
 
 
+def _intervention_config_version() -> str:
+    # Lazy: sglang.srt.capture imports the model-side buffer registry.
+    from sglang.srt.capture.config import intervention_config_version
+
+    return intervention_config_version()
+
+
 def _validate_watermark_request(sampling_params: SamplingParams) -> None:
     watermark = sampling_params.watermark
     features = get_exec().features
@@ -1666,6 +1673,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_port=obj.bootstrap_port,
                 bootstrap_room=bootstrap_room,
                 lora_id=obj.lora_id,
+                intervention_profile_idx=obj.intervention_profile_idx,
+                intervention_config_version=_intervention_config_version(),
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,

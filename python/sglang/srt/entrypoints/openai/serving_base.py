@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -17,6 +18,14 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability
 from sglang.srt.server_args import ServerArgs
+
+
+
+def _intervention_config_path() -> str:
+    from sglang.srt.capture.config import intervention_control_path
+
+    return str(intervention_control_path())
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -36,6 +45,12 @@ class OpenAIServingBase(ABC):
             and get_observability().tokenizer_metrics_allowed_custom_labels
             else None
         )
+        self._intervention_config_mtime = 0.0
+        self._intervention_model_map = self._load_intervention_model_map()
+        try:
+            self._intervention_config_mtime = os.path.getmtime(_intervention_config_path())
+        except OSError:
+            pass
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
         """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
@@ -58,6 +73,38 @@ class OpenAIServingBase(ABC):
             base_model, adapter_name = model.split(":", 1)
 
         return base_model.strip(), adapter_name.strip() or None
+
+    def _load_intervention_model_map(self) -> dict[str, int]:
+        from pathlib import Path
+        config_path = Path(_intervention_config_path())
+        if not config_path.exists():
+            return {}
+        try:
+            cfg = json.loads(config_path.read_text())
+            from sglang.srt.capture.config import resolve_model_name_mapping
+            mapping = resolve_model_name_mapping(cfg)
+            if mapping:
+                logger.info(
+                    "[intervention] Loaded model name mapping: %s",
+                    {k: v for k, v in mapping.items()},
+                )
+            return mapping
+        except Exception as e:
+            logger.warning(
+                "[intervention] Failed to load model name mapping from %s: %s",
+                config_path, e,
+            )
+            return {}
+
+    def _resolve_intervention_profile(self, model_name: str) -> int:
+        try:
+            mtime = os.path.getmtime(_intervention_config_path())
+        except OSError:
+            mtime = 0.0
+        if mtime != self._intervention_config_mtime:
+            self._intervention_model_map = self._load_intervention_model_map()
+            self._intervention_config_mtime = mtime
+        return self._intervention_model_map.get(model_name, 0)
 
     def _resolve_lora_path(
         self,

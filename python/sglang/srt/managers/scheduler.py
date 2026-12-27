@@ -673,6 +673,17 @@ class Scheduler(
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
+        # Capture system: wire flush callback if enabled
+        self._capture_on_finish = None
+        try:
+            from sglang.srt.capture.capture_manager import flush_capture_buffers, get_status
+
+            if get_status()["initialized"]:
+                self._capture_on_finish = flush_capture_buffers
+                logger.info("[capture] Flush hook registered on scheduler")
+        except Exception:
+            pass
+
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
 
@@ -3243,6 +3254,8 @@ class Scheduler(
                 return_flat_raw_top_logprobs=recv_req.return_flat_raw_top_logprobs,
                 stream=recv_req.stream,
                 lora_id=recv_req.lora_id,
+                intervention_profile_idx=recv_req.intervention_profile_idx,
+                intervention_config_version=recv_req.intervention_config_version,
                 session_id=recv_req.session_id,
                 input_embeds=recv_req.input_embeds,
                 positional_embed_overrides=recv_req.positional_embed_overrides,
@@ -4516,6 +4529,19 @@ class Scheduler(
                     ),
                 )
 
+        # Determine the batch's intervention profile from running requests.
+        _running_profiles = {
+            req.intervention_profile_idx
+            for req in running_batch.reqs
+            if not req.finished()
+        }
+        _running_profiles.update(
+            req.intervention_profile_idx for req in adder.can_run_list
+        )
+        batch_intervention_profile = (
+            next(iter(_running_profiles)) if _running_profiles else None
+        )
+
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
@@ -4537,6 +4563,12 @@ class Scheduler(
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
             ):
                 continue
+
+            if batch_intervention_profile is not None and (
+                req.intervention_profile_idx != batch_intervention_profile
+            ):
+                continue
+
 
             running_bs = len(running_batch.reqs)
             candidate_beam_width = (
@@ -4601,6 +4633,9 @@ class Scheduler(
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
+
+            if batch_intervention_profile is None:
+                batch_intervention_profile = req.intervention_profile_idx
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -5593,6 +5628,11 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        if hasattr(self, "_capture_on_finish") and self._capture_on_finish is not None:
+            for req in batch.reqs:
+                if not getattr(req, "_capture_flushed", False):
+                    req._capture_pool_idx = req.kv.req_pool_idx
+
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
@@ -5629,6 +5669,18 @@ class Scheduler(
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
+
+        # Capture: flush buffers for completed requests (once per request)
+        if hasattr(self, "_capture_on_finish") and self._capture_on_finish is not None:
+            for req in batch.reqs:
+                if req.finished() and not getattr(req, "_capture_flushed", False):
+                    req._capture_flushed = True
+                    self._capture_on_finish(
+                        req.rid,
+                        len(getattr(req, "origin_input_ids", [])),
+                        req_pool_idx=getattr(req, "_capture_pool_idx", None),
+                        prompt_text=req.origin_input_text,
+                    )
 
         self._record_step_counters(batch, result)
 
@@ -6811,6 +6863,7 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

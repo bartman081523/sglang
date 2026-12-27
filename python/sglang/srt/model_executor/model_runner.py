@@ -1069,6 +1069,73 @@ class ModelRunner:
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
 
+        # Capture system: register buffers for CUDA-graph-compatible telemetry.
+        # Runs after alloc_memory_pool (self.max_running_requests available)
+        # and before init_cuda_graphs (buffers must exist for graph capture).
+        try:
+            from sglang.srt.capture.buffer_registry import register_capture_buffers
+            from sglang.srt.capture.capture_manager import init_flush_system
+
+            _capture_cfg = register_capture_buffers(
+                self.model,
+                max_running_requests=self.req_to_token_pool._alloc_size,
+                max_prefill_tokens=self.server_args.chunked_prefill_size,
+            )
+            if _capture_cfg is not None:
+                from sglang.srt.capture.config import validate_capture_runtime
+
+                _graph_cfg = get_exec().graph.cuda_graph_config
+                for _w in validate_capture_runtime(
+                    _capture_cfg,
+                    prefill_graph_backend=(
+                        _graph_cfg.prefill.backend if _graph_cfg is not None else None
+                    ),
+                    attn_dp_size=get_parallel().attn_dp_size,
+                    input_scattered=bool(get_parallel().enable_attn_tp_input_scattered),
+                    disable_radix_cache=self.server_args.disable_radix_cache,
+                    max_running_requests=self.server_args.max_running_requests,
+                ):
+                    logger.warning(_w)
+                init_flush_system(self.model, _capture_cfg)
+                logger.info("[capture] Capture system initialized")
+        except (RuntimeError, ValueError):
+            raise
+        except Exception as _e:
+            logger.warning("[capture] Init failed (non-fatal): %s", _e)
+
+        # Intervention system: register gate offset + logit floor buffers
+        try:
+            from sglang.srt.capture.buffer_registry import register_intervention_buffers
+
+            _intervention_cfg = register_intervention_buffers(
+                self.model,
+                max_req_pool_size=self.req_to_token_pool._alloc_size,
+            )
+            if _intervention_cfg is not None:
+                from sglang.srt.capture.buffer_registry import decoder_replay_tail_active
+                from sglang.srt.capture.config import validate_intervention_runtime
+                from sglang.srt.capture.intervention_watcher import start_watcher
+
+                _graph_cfg = get_exec().graph.cuda_graph_config
+                validate_intervention_runtime(
+                    prefill_graph_backend=(
+                        _graph_cfg.prefill.backend if _graph_cfg is not None else None
+                    ),
+                    decoder_tail_graph_active=decoder_replay_tail_active(self.model),
+                )
+                start_watcher(self.model)
+                logger.info("[intervention] Intervention system initialized (hot-reload active)")
+        except Exception as _e:
+            from sglang.srt.capture.config import (
+                InterventionRuntimeError,
+                raise_if_intervention_configured,
+            )
+
+            if isinstance(_e, InterventionRuntimeError):
+                raise
+            raise_if_intervention_configured(_e)
+            logger.warning("[intervention] Init failed (non-fatal): %s", _e)
+
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
         # capture idempotent).
