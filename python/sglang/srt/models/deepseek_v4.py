@@ -3760,6 +3760,10 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             hidden_states = apply_pre_attn_direction(self, hidden_states, forward_batch)
 
         quantized = residual_batch.written_residual(forward_batch).quantized
+        if hasattr(self, "_pre_attn_direction"):
+            from sglang.srt.capture.intervention import attention_x_quant
+
+            quantized = attention_x_quant(self, quantized)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             hidden_states = self._run_boundary_attention(
                 hidden_states, positions, forward_batch, quantized
@@ -3845,8 +3849,17 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
+        quantized = residual_batch.written_residual(forward_batch).quantized
+        if hasattr(self, "_pre_attn_direction"):
+            from sglang.srt.capture.intervention import (
+                apply_pre_attn_direction,
+                attention_x_quant,
+            )
+
+            hidden_states = apply_pre_attn_direction(self, hidden_states, forward_batch)
+            quantized = attention_x_quant(self, quantized)
         state.hidden_states_after_input_norm = hidden_states
-        state.attn_x_quant = residual_batch.written_residual(forward_batch).quantized
+        state.attn_x_quant = quantized
         if get_moe_a2a_backend().is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(

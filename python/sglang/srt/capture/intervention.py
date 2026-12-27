@@ -145,6 +145,14 @@ def apply_residual_direction(
     return hidden_states
 
 
+def attention_x_quant(layer: torch.nn.Module, quantized):
+    """The boundary's pre-quantized attention operand, or None when a pre-attn hook is registered: that operand is
+    quantized before the hook rewrites the input, so the projections must quantize the hooked rows themselves."""
+    if hasattr(layer, "_pre_attn_direction"):
+        return None
+    return quantized
+
+
 def apply_pre_attn_direction(
     layer: torch.nn.Module,
     hidden_states: torch.Tensor,
