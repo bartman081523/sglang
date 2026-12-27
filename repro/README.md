@@ -12,10 +12,12 @@ prompts.
 
 ## Branches
 
-Two model lines, never merged (a merged tree would be code we did not run):
+Two model lines, plus two merge candidates:
 
 - `release/v41`: activation capture and pre-attention steering for DeepSeek-V4.1-Flash (8x H200 and 8x B200).
 - `release/glm53`: activation capture and pre-attention steering for GLM-5.3 (FP8 and BF16; 8x B200 / 8x B300).
+- `release/unified`: `release/v41` and `release/glm53` merged into one tree; an untested merge candidate, not GPU-validated.
+- `release/unified-upstream`: `release/unified` merged with a later upstream sglang main; an untested merge candidate, not GPU-validated.
 
 The first commit on both branches adds this kit. BUG-NNN, D-numbers and XP ids in comments are the authors' internal
 issue/experiment labels; that tracker is not public.
