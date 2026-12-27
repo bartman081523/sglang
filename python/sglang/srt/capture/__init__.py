@@ -1,6 +1,6 @@
 """Capture and intervention system for CUDA-graph-compatible expert routing.
 
-Capture (US-012): In-graph accumulation using only graph-safe ops.
+Capture: In-graph accumulation using only graph-safe ops.
 Intervention: Gate offset and logit floor modifications to routing logits.
 Both use registered buffers — no Python callbacks, no CPU sync, no control
 flow during graph replay.

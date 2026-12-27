@@ -58,7 +58,7 @@ def _warn_once(key, msg: str, *args) -> None:
 
 
 def _skip(hook: str, reason: str) -> None:
-    """Count a hook call that recorded nothing (R3: no early return goes uncounted)."""
+    """Count a hook call that recorded nothing (no early return goes uncounted)."""
     _warn_once((hook, reason), "%s: skipped (%s). Further occurrences are counted, not logged.", hook, reason)
 
 
@@ -356,7 +356,7 @@ def capture_residual(
     Called from DecoderLayer.forward() after MoE processing (main stream).
     """
     if not _is_real_tensor(hidden_states):
-        # TODO: F12 / BUG-137. Post-merge layers return an OwedOutput handle,
+        # TODO (BUG-137): Post-merge layers return an OwedOutput handle,
         # so only the last layer reaches here as a tensor; the fix waits on the residual-semantics decision.
         if hasattr(layer, "_residual_accum") or hasattr(layer, "_residual_stream_buf"):
             _skip("capture_residual", "not_tensor")

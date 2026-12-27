@@ -1,8 +1,10 @@
 ## About this fork
 
-This fork of SGLang adds pre-attention direction steering for Mixture-of-Experts models: a direction is added to
-the attention input of selected layers with a per-layer strength α, and the α vector is tuned with CMA-ES. It also
-adds per-request activation capture (MoE routing and activation statistics).
+This fork of SGLang adds pre-attention direction steering for Mixture-of-Experts models: on the normalized attention
+input of selected layers, the component along a unit direction d is projected out and rescaled,
+h ← h − α·(h·d)·d, with a per-layer strength α (α = 1 removes the component, α > 1 overshoots, α < 0 amplifies
+it). The α vector is tuned with CMA-ES. The fork also adds per-request activation capture (MoE routing and
+activation statistics).
 
 | Branch | Model line |
 |---|---|
