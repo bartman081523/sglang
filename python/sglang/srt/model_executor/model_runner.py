@@ -1069,6 +1069,69 @@ class ModelRunner:
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
 
+        # Capture system: register buffers for CUDA-graph-compatible telemetry.
+        # Runs after alloc_memory_pool (self.max_running_requests available)
+        # and before init_cuda_graphs (buffers must exist for graph capture).
+        try:
+            from sglang.srt.capture.buffer_registry import register_capture_buffers
+            from sglang.srt.capture.capture_manager import init_flush_system
+
+            _capture_cfg = register_capture_buffers(
+                self.model,
+                max_running_requests=self.req_to_token_pool._alloc_size,
+                max_prefill_tokens=self.server_args.chunked_prefill_size,
+            )
+            if _capture_cfg is not None:
+                max_rr = self.server_args.max_running_requests
+                if max_rr is not None and max_rr > 1 and not _capture_cfg.get("parallel_capture", False):
+                    raise RuntimeError(
+                        f"[capture] Legacy (non-parallel) capture requires max_running_requests=1 "
+                        f"(got {max_rr}). Enable parallel_capture or set --max-running-requests 1."
+                    )
+                init_flush_system(self.model, _capture_cfg)
+                logger.info("[capture] Capture system initialized")
+        except RuntimeError:
+            raise
+        except Exception as _e:
+            logger.warning("[capture] Init failed (non-fatal): %s", _e)
+
+        # Intervention system: register gate offset + logit floor buffers
+        try:
+            from sglang.srt.capture.buffer_registry import register_intervention_buffers
+
+            _intervention_cfg = register_intervention_buffers(
+                self.model,
+                max_req_pool_size=self.req_to_token_pool._alloc_size,
+            )
+            if _intervention_cfg is not None:
+                from sglang.srt.capture.config import validate_intervention_runtime
+                from sglang.srt.capture.intervention_watcher import start_watcher
+                from sglang.srt.runtime_context import get_disagg
+
+                _graph_cfg = get_exec().graph.cuda_graph_config
+                validate_intervention_runtime(
+                    prefill_graph_backend=(
+                        _graph_cfg.prefill.backend if _graph_cfg is not None else None
+                    ),
+                    graph_mode=envs.SGLANG_ENABLE_INTERVENTION_GRAPHS.get(),
+                    speculative_algorithm=get_spec().speculative_algorithm,
+                    attn_dp_size=get_parallel().attn_dp_size,
+                    disaggregation_mode=get_disagg().disaggregation_mode,
+                    two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
+                )
+                start_watcher(self.model)
+                logger.info("[intervention] Intervention system initialized (hot-reload active)")
+        except Exception as _e:
+            from sglang.srt.capture.config import (
+                InterventionRuntimeError,
+                raise_if_intervention_configured,
+            )
+
+            if isinstance(_e, InterventionRuntimeError):
+                raise
+            raise_if_intervention_configured(_e)
+            logger.warning("[intervention] Init failed (non-fatal): %s", _e)
+
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
         # capture idempotent).
@@ -2048,6 +2111,10 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        from sglang.srt.capture.intervention import set_forward_profile
+
+        # Graph replays read the intervention profile from a device buffer; write it before any dispatch.
+        set_forward_profile(forward_batch.intervention_profile_idx)
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)

@@ -2039,6 +2039,20 @@ async def available_models():
                 )
             )
 
+    # Add intervention profile model names
+    serving_chat = getattr(app.state, "openai_serving_chat", None)
+    if serving_chat is not None:
+        for profile_model_name in serving_chat._intervention_model_map:
+            if profile_model_name not in served_model_names:
+                model_cards.append(
+                    ModelCard(
+                        id=profile_model_name,
+                        root=served_model_names[0],
+                        parent=served_model_names[0],
+                        max_model_len=_global_state.tokenizer_manager.model_config.context_len,
+                    )
+                )
+
     return ModelList(data=model_cards)
 
 
@@ -2046,8 +2060,13 @@ async def available_models():
 async def retrieve_model(model: str):
     """Retrieves a model instance, providing basic information about the model."""
     served_model_names = [_global_state.tokenizer_manager.served_model_name]
+    serving_chat = getattr(app.state, "openai_serving_chat", None)
+    intervention_names = (
+        set(serving_chat._intervention_model_map) if serving_chat is not None else set()
+    )
+    all_known = set(served_model_names) | intervention_names
 
-    if model not in served_model_names:
+    if model not in all_known:
         return ORJSONResponse(
             status_code=404,
             content={
@@ -2062,7 +2081,7 @@ async def retrieve_model(model: str):
 
     return ModelCard(
         id=model,
-        root=model,
+        root=served_model_names[0],
         max_model_len=_global_state.tokenizer_manager.model_config.context_len,
     )
 

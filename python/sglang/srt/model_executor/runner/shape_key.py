@@ -28,3 +28,5 @@ class ShapeKey:
     attention_variant: Optional[str] = None
     # Target-verify logits format (vocab shards or full logits); None is the only one.
     logits_variant: Optional[str] = None
+    # Intervention profile index for multi-profile serving (capture hooks).
+    intervention_profile_idx: int = 0

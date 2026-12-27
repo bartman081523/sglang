@@ -1826,6 +1826,9 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
+    # Fork interventions: allow prefill CUDA graphs while interventions are on (graph-compatible
+    # hooks: device-side profile, shared scratch); the DeepSeek-V4 replay tail stays refused.
+    SGLANG_ENABLE_INTERVENTION_GRAPHS = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(

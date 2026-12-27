@@ -540,9 +540,11 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
     fc1_expert_weights = quant_info.w13_weight
     fc2_expert_weights = quant_info.w2_weight
     if weight_global_scale is not None:
-        from flashinfer import mxfp8_quantize
+        from sglang.srt.layers.quantization.fp8_utils import (
+            flashinfer_mxfp8_quantize,
+        )
 
-        x, input_sf = mxfp8_quantize(
+        x, input_sf = flashinfer_mxfp8_quantize(
             x,
             is_sf_swizzled_layout=True,
             alignment=32,

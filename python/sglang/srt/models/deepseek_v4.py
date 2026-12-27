@@ -1874,6 +1874,13 @@ class MQALayer(MqaAttentionBase):
             kv = qkv_a[..., self.q_lora_rank :]
         else:
             kv, _ = self.wkv(x)
+
+        # capture_mla_latent: snapshot only (single copy_() on stream_kv)
+        if hasattr(self, "_mla_snapshot"):
+            from sglang.srt.capture.cuda_graph_capture import capture_mla_latent
+
+            capture_mla_latent(self, kv)
+
         token_to_kv_pool = get_token_to_kv_pool()
         if TYPE_CHECKING:
             assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
@@ -3048,6 +3055,11 @@ class MQALayer(MqaAttentionBase):
                     inverse=True,
                 )
 
+            if hasattr(self, "_head_norms"):
+                from sglang.srt.capture.cuda_graph_capture import capture_head_probe
+
+                capture_head_probe(self, o, forward_batch.req_pool_indices)
+
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
             if fuse_rope_wo_a:
@@ -3736,15 +3748,43 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
+
+        if hasattr(self, "_capture_pre_attn_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_attn
+
+            capture_pre_attn(self, hidden_states, forward_batch.req_pool_indices)
+
+        if hasattr(self, "_pre_attn_direction"):
+            from sglang.srt.capture.intervention import apply_pre_attn_direction
+
+            hidden_states = apply_pre_attn_direction(self, hidden_states, forward_batch)
+
         quantized = residual_batch.written_residual(forward_batch).quantized
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             hidden_states = self._run_boundary_attention(
                 hidden_states, positions, forward_batch, quantized
             )
+
+            if hasattr(self.self_attn, "_mla_accum"):
+                from sglang.srt.capture.cuda_graph_capture import accumulate_mla_snapshot
+
+                accumulate_mla_snapshot(self.self_attn, forward_batch.req_pool_indices)
+
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
+
+        if hasattr(self, "_capture_pre_moe_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_moe
+
+            capture_pre_moe(self, hidden_states, forward_batch.req_pool_indices)
+
+        if hasattr(self, "_residual_dirs"):
+            from sglang.srt.capture.intervention import apply_residual_direction
+
+            hidden_states = apply_residual_direction(self, hidden_states, forward_batch)
+
         transport = self.ffn_boundary.transport_context(forward_batch)
         with self.ffn_boundary.exit(forward_batch) as output:
             hidden_states = self.mlp(
@@ -3756,6 +3796,16 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
             )
+
+            if hasattr(self, "_residual_accum"):
+                from sglang.srt.capture.cuda_graph_capture import (
+                    capture_residual,
+                    capture_dla,
+                )
+
+                capture_residual(self, hidden_states, forward_batch.req_pool_indices)
+                capture_dla(self, hidden_states, forward_batch.req_pool_indices)
+
             return output.finish(hidden_states)
 
     @functools.cached_property

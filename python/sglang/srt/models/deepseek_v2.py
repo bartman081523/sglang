@@ -598,6 +598,27 @@ class MoEGate(nn.Module):
 
             logits = linear_bf16_fp32(hidden_states, self.weight)
 
+        # capture_gate_logits: In-graph routing capture (CUDA-graph-safe, captures UNMODIFIED logits)
+        if hasattr(self, "_routing_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_routing
+
+            _rpi = forward_batch.req_pool_indices if forward_batch is not None else None
+            capture_routing(self, logits, _rpi)
+
+        # Baked gate bias (from offline intervention tool)
+        if hasattr(self, "bias") and self.bias is not None:
+            logits = logits + self.bias
+
+        # Intervention: intervention_gate_offset then intervention_logit_floor
+        if hasattr(self, "_gate_offset_dirs"):
+            from sglang.srt.capture.intervention import apply_gate_offset
+
+            logits = apply_gate_offset(self, logits)
+        if hasattr(self, "_logit_floor"):
+            from sglang.srt.capture.intervention import apply_logit_floor
+
+            logits = apply_logit_floor(self, logits)
+
         return logits
 
 
@@ -1150,6 +1171,7 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     input_ids,
                     input_ids_global=input_ids_global,
+                    forward_batch=forward_batch,
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
@@ -1161,6 +1183,7 @@ class DeepseekV2MoE(nn.Module):
                     input_ids,
                     input_ids_global=input_ids_global,
                     skip_shared_experts=skip_shared_experts,
+                    forward_batch=forward_batch,
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
@@ -1176,6 +1199,7 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
@@ -1239,7 +1263,14 @@ class DeepseekV2MoE(nn.Module):
                     router_logits,
                     **topk_kwargs,
                 )
-        # Issued after the router so the main chain stays on the main stream at replay.
+        if hasattr(self.gate, "_capture_expert_sel_freq"):
+            from sglang.srt.capture.cuda_graph_capture import capture_expert_selection
+
+            _rpi_sel = forward_batch.req_pool_indices if forward_batch is not None else None
+            _std = topk_output.to_standard(layer_id=self.layer_id)
+            capture_expert_selection(
+                self.gate, _std.topk_ids, _std.topk_weights, _rpi_sel
+            )
         routed_pre_quant_input = pre_quant_input
         if should_quant_routed_input_mxfp8:
             with torch.cuda.stream(self.routed_quant_stream):
@@ -1367,6 +1398,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
         skip_shared_experts: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
@@ -1427,6 +1459,14 @@ class DeepseekV2MoE(nn.Module):
                     hidden_states,
                     router_logits,
                     **topk_kwargs,
+                )
+            if hasattr(self.gate, "_capture_expert_sel_freq"):
+                from sglang.srt.capture.cuda_graph_capture import capture_expert_selection
+
+                _rpi_sel = forward_batch.req_pool_indices if forward_batch is not None else None
+                _std = topk_output.to_standard(layer_id=self.layer_id)
+                capture_expert_selection(
+                    self.gate, _std.topk_ids, _std.topk_weights, _rpi_sel
                 )
         else:
             pre_quant_input = None
@@ -1618,6 +1658,21 @@ class DeepseekV2MoE(nn.Module):
                 router_logits,
                 **topk_kwargs,
             )
+            if hasattr(self.gate, "_capture_expert_sel_freq"):
+                from sglang.srt.capture.cuda_graph_capture import (
+                    capture_expert_selection,
+                )
+
+                _rpi_sel = forward_batch.req_pool_indices if forward_batch is not None else None
+                if hasattr(topk_output, "topk_ids"):
+                    capture_expert_selection(
+                        self.gate, topk_output.topk_ids, topk_output.topk_weights, _rpi_sel
+                    )
+                else:
+                    _std = topk_output.to_standard(layer_id=self.layer_id)
+                    capture_expert_selection(
+                        self.gate, _std.topk_ids, _std.topk_weights, _rpi_sel
+                    )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
@@ -1794,10 +1849,19 @@ class DeepseekV2MoE(nn.Module):
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        forward_batch=None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
+            if hasattr(self, "_shared_expert_direction"):
+                from sglang.srt.capture.intervention import (
+                    apply_shared_expert_intervention,
+                )
+
+                hidden_states = apply_shared_expert_intervention(
+                    self, hidden_states, forward_batch,
+                )
+
             if pre_quant_input is None and _is_hip:
-                # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
                 pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
             if pre_quant_input is not None:
                 # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
@@ -1979,6 +2043,14 @@ class DeepseekV2MoE(nn.Module):
         if (self.num_fused_shared_experts == 0) and is_non_idle_and_non_empty(
             state.forward_batch.forward_mode, hidden_states_mlp_input
         ):
+            if hasattr(self, "_shared_expert_direction"):
+                from sglang.srt.capture.intervention import (
+                    apply_shared_expert_intervention,
+                )
+
+                hidden_states_mlp_input = apply_shared_expert_intervention(
+                    self, hidden_states_mlp_input, state.forward_batch,
+                )
             state.shared_output = self.shared_experts(hidden_states_mlp_input)
         else:
             state.shared_output = None
@@ -2625,12 +2697,20 @@ class DeepseekV2AttentionMLA(
         if self._use_min_latency_fused_a_gemm and not prefer_bf16_splitk_over_fused_a(
             x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
         ):
-            return linear_with_fused_a_gemm(
+            qkv_latent = linear_with_fused_a_gemm(
                 self.fused_qkv_a_proj_with_mqa,
                 hidden_states,
                 backend=self.fused_a_gemm_backend,
             )
-        return self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
+        else:
+            qkv_latent = self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
+
+        if hasattr(self, "_mla_snapshot"):
+            from sglang.srt.capture.cuda_graph_capture import capture_mla_latent
+
+            capture_mla_latent(self, qkv_latent)
+
+        return qkv_latent
 
     def q_b_proj_replicated_forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.q_b_proj_qrep is not None:
@@ -2912,6 +2992,18 @@ class DeepseekV2DecoderLayer(nn.Module):
             quant_format=self._resolve_gfx95_quant_format(),
         )
 
+        # capture_pre_attn: record hidden state at post-attention-layernorm, pre-MLA
+        if hasattr(self, "_capture_pre_attn_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_attn
+
+            capture_pre_attn(self, hidden_states, forward_batch.req_pool_indices)
+
+        # intervention_pre_attn: rank-1 direction subtraction (in-place)
+        if hasattr(self, "_pre_attn_direction"):
+            from sglang.srt.capture.intervention import apply_pre_attn_direction
+
+            hidden_states = apply_pre_attn_direction(self, hidden_states, forward_batch)
+
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
                 assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
@@ -2927,6 +3019,13 @@ class DeepseekV2DecoderLayer(nn.Module):
                 input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
                 prev_topk_indices=prev_topk_indices,
             )
+
+        # accumulate_mla_snapshot: deferred accumulation on main stream (stream_kv synced)
+        if hasattr(self.self_attn, "_mla_accum"):
+            from sglang.srt.capture.cuda_graph_capture import accumulate_mla_snapshot
+
+            accumulate_mla_snapshot(self.self_attn, forward_batch.req_pool_indices)
+
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
@@ -2939,6 +3038,16 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if hasattr(self, "_capture_pre_moe_accum"):
+            from sglang.srt.capture.cuda_graph_capture import capture_pre_moe
+
+            capture_pre_moe(self, hidden_states, forward_batch.req_pool_indices)
+
+        if hasattr(self, "_residual_dirs"):
+            from sglang.srt.capture.intervention import apply_residual_direction
+
+            hidden_states = apply_residual_direction(self, hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
             gemm_output_zero_allocator = None
@@ -2963,6 +3072,15 @@ class DeepseekV2DecoderLayer(nn.Module):
                 gemm_output_zero_allocator,
             )
         hidden_states = ffn_exit.finish(hidden_states)
+
+        if hasattr(self, "_residual_accum"):
+            from sglang.srt.capture.cuda_graph_capture import (
+                capture_residual,
+                capture_dla,
+            )
+
+            capture_residual(self, hidden_states, forward_batch.req_pool_indices)
+            capture_dla(self, hidden_states, forward_batch.req_pool_indices)
 
         return (hidden_states, topk_indices)
 
